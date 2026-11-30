@@ -248,8 +248,18 @@ class _Composer:
         try:
             if previous != self.app.pid:
                 self.app.activate(self.app.pid, only_if=previous)
-            if self.app.focused_pid() != self.app.pid:
-                raise AccessibilityRejected("Conductor is not foreground for paste")
+
+                def activated():
+                    foreground = self.app.focused_pid()
+                    if foreground not in (previous, self.app.pid):
+                        raise AccessibilityRejected("The foreground app changed before paste")
+                    return foreground == self.app.pid
+
+                self.app.wait(
+                    activated,
+                    AccessibilityRejected("Conductor did not become foreground for paste"),
+                    timeout=2,
+                )
             self.app.set(editor, "AXFocused", True)
 
             def verify_editor():
@@ -258,6 +268,7 @@ class _Composer:
                     current != editor
                     or draft
                     or not self.attr(editor, "AXFocused")
+                    or self.attr(self.app.app, "AXFocusedUIElement") != editor
                     or self.app.focused_pid() != self.app.pid
                 ):
                     raise AccessibilityRejected("Conductor editor or focus changed before paste")
