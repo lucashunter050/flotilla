@@ -475,3 +475,163 @@ def test_pressed_steer_never_releases_ownership_after_turn_changes(config):
     with pytest.raises(AccessibilityUnconfirmed, match="previous"):
         delivery.send("wid", "sid", "hello", message_id="new")
     assert ax.presses == 1
+
+
+def test_multiline_projection_is_never_adopted_on_retry(config):
+    prompt = "first\n\nlast"
+    ax = Composer(config)
+    delivery = AccessibilityDelivery(config, ax, receipt_timeout=0)
+
+    def paste(editor, text, confirm):
+        assert text == prompt and confirm()[2] == ""
+        ax.draft = "first\nlast"
+        return ax.draft
+
+    ax.enter = paste
+    ax.move_at = 3  # Lose the verified target before the possible Send.
+    with pytest.raises(AccessibilityRejected, match="switched"):
+        delivery.send("wid", "sid", prompt, message_id="multiline")
+    with pytest.raises(AccessibilityRejected, match="unsent draft"):
+        AccessibilityDelivery(config, ax).send("wid", "sid", prompt, message_id="multiline")
+    assert ax.draft == "first\nlast"
+    assert ax.presses == 0
+
+
+def test_multiline_outer_whitespace_rejected_before_edit(config):
+    ax = Composer(config)
+    with pytest.raises(AccessibilityRejected, match="outer whitespace"):
+        AccessibilityDelivery(config, ax).send("wid", "sid", "first\nlast\n", message_id="m")
+    assert ax.edits == ax.presses == 0
+
+
+def test_protected_clipboard_abandons_prepress_attempt(config):
+    from slack_conductor.conductor.accessibility import AccessibilityPasteRejected
+
+    ax = Composer(config)
+
+    def protected_clipboard(*args):
+        raise AccessibilityPasteRejected()
+
+    ax.enter = protected_clipboard
+    delivery = AccessibilityDelivery(config, ax, receipt_timeout=0)
+    for _ in range(2):
+        with pytest.raises(AccessibilityPasteRejected, match="Copy ordinary text"):
+            delivery.send("wid", "sid", "first\nlast", message_id="multiline")
+    assert delivery.attempt_phase("sid", "multiline") == "paste_rejected"
+    assert ax.presses == 0
+
+
+@pytest.fixture
+def pasteboard(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    class Item:
+        def __init__(self, **types):
+            self.values = types
+            self.reads = []
+
+        @classmethod
+        def alloc(cls):
+            return cls()
+
+        def init(self):
+            return self
+
+        def types(self):
+            return tuple(self.values)
+
+        def dataForType_(self, kind):
+            self.reads.append(kind)
+            return self.values[kind]
+
+        def setData_forType_(self, data, kind):
+            self.values[kind] = data
+            return True
+
+        setString_forType_ = setData_forType_
+
+    class Board:
+        def __init__(self):
+            self.items = [
+                Item(**{"public.utf8-plain-text": b"original", "public.html": b"<b>x</b>"})
+            ]
+            self.count = 0
+            self.options = []
+
+        def changeCount(self):
+            return self.count
+
+        def pasteboardItems(self):
+            return self.items
+
+        def prepareForNewContentsWithOptions_(self, options):
+            self.options.append(options)
+            self.count += 1
+            self.items = []
+            return self.count
+
+        def writeObjects_(self, items):
+            self.items = items
+            return True
+
+    board = Board()
+    monkeypatch.setitem(
+        sys.modules,
+        "AppKit",
+        SimpleNamespace(
+            NSPasteboard=SimpleNamespace(generalPasteboard=lambda: board),
+            NSPasteboardContentsCurrentHostOnly=1,
+            NSPasteboardItem=Item,
+            NSPasteboardTypeString="public.utf8-plain-text",
+        ),
+    )
+    return board
+
+
+def test_clipboard_transfer_is_local_concealed_and_preserves_all_flavors(pasteboard):
+    from slack_conductor.conductor.accessibility import _clipboard_text
+
+    original = pasteboard.items[0].values.copy()
+    prompt = "first\n\nlast"
+    with _clipboard_text(prompt) as verify:
+        assert pasteboard.items[0].values == {
+            "public.utf8-plain-text": prompt,
+            "org.nspasteboard.ConcealedType": b"",
+            "org.nspasteboard.TransientType": b"",
+        }
+        verify()
+    assert pasteboard.items[0].values == original
+    assert pasteboard.options == [1, 1]
+
+
+@pytest.mark.parametrize(
+    ("kind", "data"),
+    [
+        ("org.nspasteboard.ConcealedType", b""),
+        ("org.nspasteboard.TransientType", b""),
+        ("com.agilebits.onepassword", b""),
+        ("public.unsnapshotable", None),
+    ],
+)
+def test_clipboard_refuses_protected_and_unsnapshotable_entries(pasteboard, kind, data):
+    from slack_conductor.conductor.accessibility import AccessibilityPasteRejected, _clipboard_text
+
+    original = pasteboard.items[0]
+    original.values[kind] = data
+    with pytest.raises(AccessibilityPasteRejected), _clipboard_text("first\nlast"):
+        pytest.fail("unsafe clipboard was taken over")
+    assert pasteboard.items[0] is original
+    assert pasteboard.changeCount() == 0
+    if data is not None:
+        assert not original.reads
+
+
+def test_clipboard_transfer_never_overwrites_a_new_copy(pasteboard):
+    from slack_conductor.conductor.accessibility import AccessibilityPasteRejected, _clipboard_text
+
+    with _clipboard_text("first\nlast") as verify:
+        pasteboard.prepareForNewContentsWithOptions_(0)
+        with pytest.raises(AccessibilityPasteRejected):
+            verify()
+    assert pasteboard.items == [] and pasteboard.options == [1, 0]

@@ -8,6 +8,7 @@ from urllib.parse import parse_qs, urlsplit
 from ..runtime import Unsupported
 from .accessibility import (
     AccessibilityDelivery,
+    AccessibilityPasteRejected,
     AccessibilityRejected,
     AccessibilitySteerExpired,
     reveal_url,
@@ -138,7 +139,7 @@ class Desktop:
         self.validate(wid, sid)
         try:
             receipt = self.delivery.reconcile(wid, sid, prompt, message_id=message_id)
-        except AccessibilitySteerExpired as exc:
+        except (AccessibilityPasteRejected, AccessibilitySteerExpired) as exc:
             raise Unsupported(str(exc)) from exc
         if receipt or self.db.pickup_message(sid, message_id):
             return ""
@@ -165,7 +166,7 @@ class Desktop:
                 if fresh and not phase:
                     warning = select_model(self.config, wid, sid, options)
                 self.delivery.send(wid, sid, prompt, message_id=message_id, steer_turn=steer_turn)
-        except AccessibilitySteerExpired as exc:
+        except (AccessibilityPasteRejected, AccessibilitySteerExpired) as exc:
             raise Unsupported(str(exc)) from exc
         except AccessibilityRejected as exc:
             if self.delivery.attempt_phase(sid, message_id) == "staging":

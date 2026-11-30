@@ -84,4 +84,6 @@ On Conductor 0.100, set `conductor_control = "accessibility"` in the Mac client'
 
 This mode opens the intended native chat for a send and can briefly bring Conductor forward. It verifies the workspace, chat, draft and native message receipt. Reading progress does not navigate the desktop. If you change chats while a message is being staged, select the intended chat to allow the recorded send to finish. Flotilla preserves unrelated drafts. New workspaces use Conductor's normal [async plan link](https://www.conductor.build/docs/reference/deep-links).
 
+For multiline Slack prompts, Flotilla uses Conductor’s Edit → Paste action to preserve code blocks and blank lines. It temporarily uses the Mac’s local clipboard and restores its previous contents if it still owns them. If a password manager is using the clipboard, wait for it to clear and resend the message.
+
 Ordinary Slack follow-ups use Conductor’s Send button to steer the running turn. Conductor may hold a follow-up until the agent can read it. Prefix a message with `[queue]` to have Flotilla hold it until the running turn finishes. If a turn ends while a steer is being staged, check the draft in Conductor before sending it as a new turn. Approvals, stopping and archiving run in Conductor itself. A collapsed sidebar can delay Slack’s completion status until the workspace is visible again.
