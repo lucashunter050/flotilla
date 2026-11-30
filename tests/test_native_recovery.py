@@ -87,6 +87,30 @@ def test_missing_runtime_never_concludes_background_job_is_dead(bridge_state):
     assert "Reconnecting" in slack.edits[-1][1]
 
 
+def test_storage_loss_resolves_reconnecting_without_claiming_provisional_result(bridge_state):
+    store, _, db, slack = bridge_state
+    sid = status(store, "storage", "watch")
+    store.update(
+        sid,
+        state="active",
+        turn_id="t",
+        tracking=Turn(content="Interim output", result_seq=1, runtime_epoch="worker").dump(),
+    )
+    poller = Poller(store, db, slack, clock=lambda: 10000)
+    db.session = lambda _: {"status": "reconnecting"}
+    poller.tick()
+    assert "Reconnecting" in slack.edits[-1][1]
+    db.session = lambda _: {
+        "status": "needs_user_input",
+        "runtime": {**runtime("worker", "attention"), "storage_interrupted_turn": "t"},
+    }
+    poller.tick()
+    assert store.status(sid)["state"] == "complete"
+    assert "Needs attention" in slack.edits[-1][1]
+    assert "storage interrupted the turn" in slack.edits[-1][1]
+    assert "Interim output" in slack.edits[-1][1]
+
+
 def test_creation_crash_reuses_slack_status_and_original_creation_intent(bridge_state):
     store, _, db, slack = bridge_state
     attempts, sends = [], []
