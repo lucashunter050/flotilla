@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import threading
+import time
 from pathlib import Path
 
 from .claude_stream import ClaudeStream
@@ -13,6 +14,7 @@ from .engines import codex_notification, codex_thread_options, command, decode
 from .process_host import launch, terminate
 
 TERMINAL_JOB_STATES = {"completed", "failed", "stopped", "cancelled", "canceled", "interrupted"}
+CALLBACK_START_GRACE = 5
 
 
 class Execution:
@@ -69,10 +71,16 @@ class Execution:
         result_error = False
         result_after_notification = False
         pending_jobs = set()
+        live_jobs = set()
+        notified_jobs = set()
+        has_live_snapshot = False
         background_seen = False
         draining = False
+        callback_deadline = None
+        callback_running = False
         needs_attention = False
         last_output = ""
+        last_result = ""
         native_known = False
         try:
             with self._lock:
@@ -118,8 +126,13 @@ class Execution:
                 lines = self._codex_lines(channel, session, turn)
             else:
                 channel.start(turn["prompt"], turn["message_id"])
-                lines = channel.lines()
+                lines = channel.lines(lambda: callback_deadline)
             for line in lines:
+                if line is None:
+                    self._drain_claude_input(sid, channel)
+                    callback_deadline = None
+                    draining = True
+                    continue
                 if len(line) > 2_000_000:
                     raise RuntimeError("Headless event exceeded size limit")
                 native_id, event = decode(session["engine"], line)
@@ -128,9 +141,27 @@ class Execution:
                 except ValueError:
                     native = {}
                 if isinstance(native, dict):
-                    if native.get("isReplay") is True:
+                    if (
+                        result_seen
+                        and not draining
+                        and native_id
+                        and (
+                            native.get("type") == "assistant"
+                            or native.get("isReplay") is True
+                            or (
+                                native.get("type") == "system"
+                                and native.get("subtype") == "status"
+                                and native.get("status") == "requesting"
+                            )
+                            or (event and event.get("kind") == "text_start")
+                        )
+                    ):
+                        callback_deadline = None
+                        callback_running = True
+                    if native_id and native.get("isReplay") is True:
                         with self._lock:
                             self._reconcile_steers(sid)
+                        result_after_notification = False
                     message = native.get("message")
                     model = native.get("model") or (
                         message.get("model") if isinstance(message, dict) else None
@@ -165,7 +196,17 @@ class Execution:
                 if event and native_known:
                     kind = event["kind"]
                     job_id = event.get("job_id")
-                    if kind == "job_started" and isinstance(job_id, str) and job_id:
+                    if kind == "background_tasks_changed":
+                        # Claude can complete one subagent run while children of
+                        # that subagent are still live and can resume it.
+                        current_jobs = set(event["job_ids"])
+                        if live_jobs - current_jobs - notified_jobs:
+                            result_after_notification = False
+                        notified_jobs.intersection_update(current_jobs)
+                        live_jobs = current_jobs
+                        has_live_snapshot = True
+                        background_seen |= bool(live_jobs)
+                    elif kind == "job_started" and isinstance(job_id, str) and job_id:
                         with self.store.connect() as db:
                             recorded = db.execute(
                                 "INSERT OR IGNORE INTO jobs VALUES (?,?,'active')", (sid, job_id)
@@ -175,7 +216,12 @@ class Execution:
                         background_seen = True
                         pending_jobs.add(job_id)
                     elif kind == "job_finished":
-                        if not isinstance(job_id, str) or job_id not in pending_jobs:
+                        if not isinstance(job_id, str):
+                            continue
+                        if job_id in live_jobs and event.get("status") in TERMINAL_JOB_STATES:
+                            notified_jobs.add(job_id)
+                            result_after_notification = False
+                        if job_id not in pending_jobs:
                             continue
                         if event.get("status") in TERMINAL_JOB_STATES:
                             self._finish_job(sid, job_id)
@@ -195,9 +241,11 @@ class Execution:
                     if event.get("kind") == "result" and not event.get("text") and last_output:
                         event["text"] = last_output
                     if kind == "result":
+                        callback_running = False
                         result_seen = True
                         result_after_notification = True
                         result_error = bool(event.get("error"))
+                        last_result = event.get("text") or ""
                         last_output = ""
                         if not final_result:
                             event["provisional"] = True
@@ -206,17 +254,24 @@ class Execution:
                         and background_seen
                         and result_seen
                         and not pending_jobs
+                        and not live_jobs
                         and not draining
                     ):
-                        # EOF lets Claude finish queued or folded-in callbacks and then exit.
-                        with self._lock:
-                            channel.close_input()
-                            self._draining.add(sid)
-                            self._active_turns.pop(sid, None)
-                        draining = True
-                    elif kind == "result" and not final_result:
+                        if result_after_notification or not has_live_snapshot:
+                            self._drain_claude_input(sid, channel)
+                            callback_deadline = None
+                            draining = True
+                        elif callback_deadline is None and not callback_running:
+                            # The live set can briefly be empty before a child
+                            # completion resumes its subagent. EOF can remove
+                            # that callback before the CLI starts it.
+                            callback_deadline = time.monotonic() + CALLBACK_START_GRACE
+                    else:
+                        callback_deadline = None
+                    if kind == "result" and not final_result and not draining:
                         channel.continue_callbacks()
-                    self._event(turn, "assistant", event)
+                    if kind != "background_tasks_changed":
+                        self._event(turn, "assistant", event)
                     if any(part.get("kind") == "question" for part in event.get("parts", [])):
                         needs_attention = True
                     if final_result:
@@ -224,7 +279,7 @@ class Execution:
             else:
                 if not native_known:
                     raise RuntimeError("Native session ID was not reported; launch needs attention")
-                if not draining or pending_jobs or not result_after_notification:
+                if not draining or pending_jobs or live_jobs or not result_after_notification:
                     raise RuntimeError("Headless process ended without a completion event")
                 try:
                     exit_code = process.wait(timeout=2)
@@ -263,9 +318,11 @@ class Execution:
                 if result_seen:
                     detail = (
                         "The worker lost contact with Claude's background work. Its outcome is unknown."
-                        if pending_jobs
+                        if pending_jobs or live_jobs
                         else "The worker lost contact with Claude before it returned the follow-up answer."
                     )
+                    if last_result:
+                        detail = f"{last_result}\n\n{detail}"
                 self._event(turn, "assistant", {"kind": "result", "error": True, "text": detail})
                 if result_seen and not needs_attention:
                     self._finish(turn, "failed", attention=False)
@@ -286,6 +343,12 @@ class Execution:
                     self._active_turns.pop(sid, None)
                     self._draining.discard(sid)
                 self._wake.set()
+
+    def _drain_claude_input(self, sid, channel):
+        with self._lock:
+            channel.close_input()
+            self._draining.add(sid)
+            self._active_turns.pop(sid, None)
 
     def _finish_job(self, sid, job_id):
         with self.store.connect() as db:

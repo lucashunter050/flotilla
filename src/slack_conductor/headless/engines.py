@@ -93,6 +93,18 @@ def decode(engine, line):
         event = translate(source)
         if event and (event.get("foreign") or event.get("nested")):
             return None, None
+        if kind == "system" and source.get("subtype") == "background_tasks_changed":
+            tasks = source.get("tasks")
+            if isinstance(tasks, list) and all(
+                isinstance(task, dict) and isinstance(task.get("task_id"), str) and task["task_id"]
+                for task in tasks
+            ):
+                event = {
+                    "kind": "background_tasks_changed",
+                    "job_ids": [
+                        task["task_id"] for task in tasks if task.get("ambient") is not True
+                    ],
+                }
         return source.get("session_id"), event
     return None, None
 

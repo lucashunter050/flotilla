@@ -68,6 +68,36 @@ if engine == 'claude':
         while not release.exists():
             time.sleep(0.02)
         print(json.dumps({'type':'system','subtype':'init','session_id':identity}), flush=True)
+    if prompt in {'background-live-child', 'background-live-child-lost', 'background-no-callback'}:
+        def system(subtype, **fields):
+            print(json.dumps({'type': 'system', 'session_id': identity,
+                              'subtype': subtype, **fields}), flush=True)
+        child = {'task_id': 'child', 'task_type': 'local_bash', 'parent_task_id': 'agent'}
+        system('task_started', task_id='agent')
+        system('background_tasks_changed', tasks=[{'task_id': 'agent'}, child])
+        print(json.dumps({'type': 'result', 'session_id': identity, 'result': 'Waiting'}), flush=True)
+        system('task_notification', task_id='agent', status='completed')
+        system('background_tasks_changed', tasks=[child])
+        system('task_started', task_id='waiter')
+        system('task_notification', task_id='waiter', status='completed')
+        if prompt == 'background-live-child-lost':
+            sys.exit(0)
+        release = Path(os.environ['HEADLESS_CALLS'] + '.release')
+        while not release.exists():
+            time.sleep(0.02)
+        # stdin must still be open while the child is live.
+        import select
+        assert not select.select([sys.stdin], [], [], 0)[0]
+        system('background_tasks_changed', tasks=[{'task_id': 'watcher', 'ambient': True}])
+        if prompt == 'background-no-callback':
+            assert sys.stdin.readline() == ''
+            sys.exit(0)
+        system('status', status='requesting')
+        time.sleep(0.2)
+        assert not select.select([sys.stdin], [], [], 0)[0]
+        print(json.dumps({'type': 'result', 'session_id': identity, 'result': 'Child callback'}), flush=True)
+        assert sys.stdin.readline() == ''
+        sys.exit(0)
     if prompt == 'background-overlap':
         task = {'type': 'system', 'session_id': identity}
         def system(subtype, **fields):
@@ -437,6 +467,58 @@ def test_job_finishing_during_callback_keeps_its_own_callback_pending(tmp_path, 
         Path(str(calls) + ".release").touch()
         _wait(lambda: runtime.observe(sid)["rest"]["confirmed"])
         assert runtime.observe(sid)["events"][-1]["event"]["text"] == "claude answer"
+    finally:
+        runtime.shutdown()
+
+
+def test_live_child_keeps_claude_open_after_last_reported_job(tmp_path, monkeypatch):
+    config, calls = _fixture(tmp_path)
+    monkeypatch.setenv("HEADLESS_CALLS", str(calls))
+    monkeypatch.setattr("slack_conductor.headless.execution.CALLBACK_START_GRACE", 0.1)
+    runtime = HeadlessRuntime(config)
+    sid = runtime.create("create", {})["session_id"]
+    runtime.submit("send", sid, "m", "r", "background-live-child", {})
+    runtime.start({sid: sid})
+    try:
+        _wait(
+            lambda: any(
+                row["event"].get("job_id") == "waiter" and row["event"]["kind"] == "job_finished"
+                for row in runtime.observe(sid)["events"]
+            )
+        )
+        assert not runtime.observe(sid)["rest"]["confirmed"]
+        Path(str(calls) + ".release").touch()
+        _wait(lambda: runtime.observe(sid)["rest"]["confirmed"])
+        result = runtime.observe(sid)["events"][-1]["event"]
+        assert result["text"] == "Child callback"
+        assert not result["error"]
+    finally:
+        runtime.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("prompt", "detail"),
+    [
+        ("background-live-child-lost", "outcome is unknown"),
+        ("background-no-callback", "before it returned the follow-up answer"),
+    ],
+)
+def test_live_child_stream_exit_preserves_progress_as_failed(tmp_path, monkeypatch, prompt, detail):
+    config, calls = _fixture(tmp_path)
+    monkeypatch.setenv("HEADLESS_CALLS", str(calls))
+    monkeypatch.setattr("slack_conductor.headless.execution.CALLBACK_START_GRACE", 0.1)
+    runtime = HeadlessRuntime(config)
+    sid = runtime.create("create", {})["session_id"]
+    runtime.submit("send", sid, "m", "r", prompt, {})
+    runtime.start({sid: sid})
+    try:
+        _wait(lambda: runtime.observe(sid)["rest"]["result_candidate"])
+        Path(str(calls) + ".release").touch()
+        _wait(lambda: runtime.observe(sid)["rest"]["confirmed"])
+        result = runtime.observe(sid)["events"][-1]["event"]
+        assert result["error"]
+        assert result["text"].startswith("Waiting\n\n")
+        assert detail in result["text"]
     finally:
         runtime.shutdown()
 
