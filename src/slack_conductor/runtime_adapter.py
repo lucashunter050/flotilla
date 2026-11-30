@@ -6,6 +6,10 @@ def local_runtime(config, *, daemon):
         from .headless.runtime import HeadlessRuntime
 
         return HeadlessRuntime(config)
+    if config.conductor_control == "accessibility":
+        from .conductor.desktop import Desktop, DesktopRuntime
+
+        return DesktopRuntime(config, Desktop(config))
     from .conductor.native import Conductor
     from .conductor.session_runtime import ConductorRuntime
 

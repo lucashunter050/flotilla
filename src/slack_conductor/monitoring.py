@@ -302,6 +302,11 @@ def report(config, root=None, *, runtime_ready=None, slack_ready=None):
             "service": _lock_check(config.state_dir),
             "server_health": _server_health(config),
         }
+        if config.runtime_adapter == "conductor" and config.conductor_control == "accessibility":
+            checks.pop("native_attachment")
+            checks["desktop_composer"] = _json_status(
+                config.state_dir / "remote-status.json", now, 5, ready_key="ready"
+            )
         if config.runtime_adapter == "headless":
             from .runtime_local import RuntimeProxy
 

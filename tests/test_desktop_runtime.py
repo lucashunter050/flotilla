@@ -1,0 +1,133 @@
+from contextlib import nullcontext
+from unittest.mock import Mock
+
+import pytest
+
+from slack_conductor.conductor.accessibility import _Composer
+from slack_conductor.conductor.desktop import Desktop, DesktopDB, DesktopRuntime
+from slack_conductor.conductor.journal import Unconfirmed
+from slack_conductor.conductor.ui_observation import DesktopActivity
+from slack_conductor.config import Config
+from slack_conductor.runtime import Unsupported
+
+
+def test_background_composer_requires_exact_chat_and_unlocked_desktop():
+    composer = _Composer.__new__(_Composer)
+    composer.app = Mock()
+    composer.app.unattended.return_value = False
+    composer.app.find.return_value = "area"
+    composer.attr = lambda node, key: {
+        (composer.app.app, "AXFocusedWindow"): "window",
+        (
+            "area",
+            "AXURL",
+        ): "tauri://localhost/project/p/workspace/w?activeTabType=session&sessionId=s",
+    }.get((node, key))
+    assert composer._area("p", "w", "s") == "area"
+    assert composer._area("p", "w", "different") is None
+    composer.app.focused_pid.assert_not_called()
+    composer.app.unattended.return_value = True
+    assert composer._area("p", "w", "s") is None
+
+
+def test_sidebar_requires_matching_live_rest_and_durable_session_state():
+    cached = Mock(return_value={"w": {"Unread"}})
+    generation = Mock(return_value="app:first")
+    now = Mock(return_value=1)
+    activity = DesktopActivity(read=cached, process=generation, clock=now)
+    row = {"workspace_id": "w", "status": "idle"}
+    assert activity.snapshot(row)["runtime"]["activity"] == "idle"
+    assert activity.snapshot({**row, "workspace_id": "other"})["status"] == "reconnecting"
+    cached.assert_called_once()
+    now.return_value = 4
+    cached.return_value = {"w": {"Working", "Unread"}}
+    assert activity.snapshot(row)["status"] == "working"
+    cached.return_value = {"w": {"Waiting for background tasks", "Unread"}}
+    generation.return_value = "app:replacement"
+    assert activity.snapshot(row)["status"] == "waiting"
+    generation.return_value = None
+    assert activity.snapshot(row)["status"] == "reconnecting"
+
+
+def test_busy_queue_retries_without_touching_the_composer(tmp_path, monkeypatch):
+    cfg = Config(state_dir=tmp_path)
+    native = Desktop(cfg)
+    native.validate = Mock()
+    native.delivery = Mock()
+    native.delivery.reconcile.return_value = None
+    native.delivery.attempt_phase.return_value = None
+    native.db.pickup_message = Mock(return_value=None)
+    monkeypatch.setattr(
+        "slack_conductor.conductor.db.ConductorDB.session", lambda self, sid: {"status": "working"}
+    )
+    with pytest.raises(Unconfirmed):
+        native.send("w", "s", "p", {"send_mode": "queue"}, message_id="m")
+    native.delivery.send.assert_not_called()
+
+
+def test_busy_steer_passes_exact_active_turn_to_composer(tmp_path, monkeypatch):
+    native = Desktop(Config(state_dir=tmp_path))
+    native.validate = Mock()
+    native.delivery = Mock()
+    native.delivery.reconcile.return_value = None
+    native.delivery.attempt_phase.return_value = None
+    native.db.pickup_message = Mock(return_value=None)
+    native.db.has_user_messages = Mock(return_value=True)
+    native.db.latest_turn = Mock(return_value="active-turn")
+    native.provision = Mock()
+    monkeypatch.setattr(
+        "slack_conductor.conductor.db.ConductorDB.session",
+        lambda self, sid: {"status": "working", "model": "opus-5-5-1m"},
+    )
+    monkeypatch.setattr(
+        "slack_conductor.conductor.desktop.selected_chat", lambda wid, sid: nullcontext()
+    )
+    native.send("w", "s", "p", {"send_mode": "steer", "model": "Opus 5.5"}, message_id="m")
+    native.delivery.send.assert_called_once_with(
+        "w", "s", "p", message_id="m", steer_turn="active-turn"
+    )
+
+
+def test_uncertain_prior_transport_send_cannot_change_routes(tmp_path):
+    cfg = Config(state_dir=tmp_path)
+    native = Desktop(cfg)
+    native.validate = Mock()
+    native.db.pickup_message = Mock(return_value=None)
+    native.legacy.enqueue("send:mid", {"op": "send", "message_id": "mid"})
+    with pytest.raises(Unconfirmed, match="already owns"):
+        native.send("w", "s", "p", {"send_mode": "queue"}, message_id="mid")
+
+
+def test_existing_message_receipt_maps_to_actual_desktop_message(monkeypatch, tmp_path):
+    delivery = Mock()
+    delivery.receipt.return_value = {"native_message_id": "real-id"}
+    db = DesktopDB(tmp_path / "native", delivery, None)
+    monkeypatch.setattr(
+        "slack_conductor.conductor.db.ConductorDB.pickup_message", lambda self, sid, mid: (sid, mid)
+    )
+    assert db.pickup_message("native-chat", "flotilla-id") == ("native-chat", "real-id")
+
+
+def test_desktop_reports_only_working_capabilities(tmp_path):
+    cfg = Config(state_dir=tmp_path, model="Opus 5.5")
+    native = Desktop(cfg)
+    native.ready = lambda: True
+    runtime = DesktopRuntime(cfg, native)
+    probe = runtime.probe()
+    assert probe["capabilities"]["queue"] and probe["capabilities"]["steer"]
+    assert cfg.model in probe["configuration"]["models"]
+    assert not probe["capabilities"]["respond"]
+    with pytest.raises(Unsupported):
+        native.archive("w", "s")
+
+
+def test_abandoned_steer_is_terminal_before_any_focus_or_composer_action(tmp_path):
+    from slack_conductor.conductor.accessibility import AccessibilitySteerExpired
+
+    native = Desktop(Config(state_dir=tmp_path))
+    native.validate = Mock()
+    native.delivery = Mock()
+    native.delivery.reconcile.side_effect = AccessibilitySteerExpired()
+    with pytest.raises(Unsupported, match="Review the draft"):
+        native.send("w", "s", "p", {"send_mode": "steer"}, message_id="m")
+    native.delivery.send.assert_not_called()

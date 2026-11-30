@@ -81,7 +81,7 @@ class RuntimeProxy:
                 connection.connect(str(self.path))
             except OSError as exc:
                 raise RuntimeError(
-                    "Headless worker is not running; start 'flotilla client run'"
+                    "Local worker is not running; start 'flotilla client run'"
                 ) from exc
             connection.sendall(request)
             with connection.makefile("rb") as stream:
