@@ -227,8 +227,18 @@ class ClaudeStream:
                 self._started = True
             response.set_result(None)
 
-    def lines(self):
-        while (line := self.events.get()) is not None:
+    def lines(self, deadline=None):
+        while True:
+            expires = deadline() if deadline is not None else None
+            try:
+                line = self.events.get(
+                    timeout=None if expires is None else max(0, expires - time.monotonic())
+                )
+            except queue.Empty:
+                yield None
+                continue
+            if line is None:
+                return
             if isinstance(line, Exception):
                 raise line
             yield line
