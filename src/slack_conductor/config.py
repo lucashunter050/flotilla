@@ -12,6 +12,7 @@ from dotenv import load_dotenv
 class Config:
     mode: str = "client"
     runtime_adapter: str = "conductor"
+    conductor_control: str = "native"
     engine: str = "claude"
     claude_binary: str = "claude"
     codex_binary: str = "codex"
@@ -67,6 +68,8 @@ class Config:
             raise ValueError("mode must be server or client")
         if cfg.runtime_adapter not in {"conductor", "headless"}:
             raise ValueError("runtime_adapter must be conductor or headless")
+        if cfg.conductor_control not in {"native", "accessibility"}:
+            raise ValueError("conductor_control must be native or accessibility")
         if cfg.engine not in {"claude", "codex"}:
             raise ValueError("engine must be claude or codex")
         if cfg.engine_permission_policy not in {"read-only", "workspace-write", "external-sandbox"}:
