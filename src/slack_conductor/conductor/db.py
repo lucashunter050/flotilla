@@ -25,7 +25,14 @@ class ConductorDB:
 
     def workspace(self, wid):
         # Bridge identities are local; Conductor's separate id can identify a remote workspace.
-        return self.one("SELECT local_id AS id,* FROM workspaces WHERE local_id=?", (wid,))
+        workspace = self.one("SELECT local_id AS id,* FROM workspaces WHERE local_id=?", (wid,))
+        project_id = workspace.get("project_id")
+        if project_id:
+            members = self.query(
+                "SELECT repository_id FROM project_repositories WHERE project_id=?", (project_id,)
+            )
+            workspace["repository_id"] = members[0]["repository_id"] if len(members) == 1 else None
+        return workspace
 
     def session(self, sid):
         return self.one("SELECT * FROM sessions WHERE id=?", (sid,))
