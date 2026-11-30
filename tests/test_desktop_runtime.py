@@ -65,7 +65,7 @@ def test_busy_queue_retries_without_touching_the_composer(tmp_path, monkeypatch)
     native.delivery.send.assert_not_called()
 
 
-def test_busy_steer_passes_exact_active_turn_to_composer(tmp_path, monkeypatch):
+def test_waiting_steer_resumes_against_exact_active_turn(tmp_path, monkeypatch):
     native = Desktop(Config(state_dir=tmp_path))
     native.validate = Mock()
     native.delivery = Mock()
@@ -75,14 +75,17 @@ def test_busy_steer_passes_exact_active_turn_to_composer(tmp_path, monkeypatch):
     native.db.has_user_messages = Mock(return_value=True)
     native.db.latest_turn = Mock(return_value="active-turn")
     native.provision = Mock()
-    monkeypatch.setattr(
-        "slack_conductor.conductor.db.ConductorDB.session",
-        lambda self, sid: {"status": "working", "model": "opus-5-5-1m"},
-    )
-    monkeypatch.setattr(
-        "slack_conductor.conductor.desktop.selected_chat", lambda wid, sid: nullcontext()
-    )
-    native.send("w", "s", "p", {"send_mode": "steer", "model": "Opus 5.5"}, message_id="m")
+    session = {"status": "waiting", "model": "opus-5-5-1m"}
+    monkeypatch.setattr("slack_conductor.conductor.db.ConductorDB.session", lambda *args: session)
+    selected = Mock(return_value=nullcontext())
+    monkeypatch.setattr("slack_conductor.conductor.desktop.selected_chat", selected)
+    options = {"send_mode": "steer", "model": "Opus 5.5"}
+    with pytest.raises(Unconfirmed, match="background work"):
+        native.send("w", "s", "p", options, message_id="m")
+    selected.assert_not_called()
+    native.delivery.send.assert_not_called()
+    session["status"] = "working"
+    native.send("w", "s", "p", options, message_id="m")
     native.delivery.send.assert_called_once_with(
         "w", "s", "p", message_id="m", steer_turn="active-turn"
     )
@@ -130,4 +133,30 @@ def test_abandoned_steer_is_terminal_before_any_focus_or_composer_action(tmp_pat
     native.delivery.reconcile.side_effect = AccessibilitySteerExpired()
     with pytest.raises(Unsupported, match="Review the draft"):
         native.send("w", "s", "p", {"send_mode": "steer"}, message_id="m")
+    native.delivery.send.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("status", "expected", "message"),
+    [
+        ("waiting", Unconfirmed, "background work"),
+        ("needs_user_input", Unsupported, "Respond to the pending request"),
+        ("needs_user_permission", Unsupported, "Respond to the pending request"),
+        ("needs_plan_response", Unsupported, "Respond to the pending request"),
+    ],
+)
+def test_queue_and_approvals_are_classified_before_composer(
+    tmp_path, monkeypatch, status, expected, message
+):
+    native = Desktop(Config(state_dir=tmp_path))
+    native.validate = Mock()
+    native.delivery = Mock()
+    native.delivery.reconcile.return_value = None
+    native.delivery.attempt_phase.return_value = None
+    native.db.pickup_message = Mock(return_value=None)
+    monkeypatch.setattr(
+        "slack_conductor.conductor.db.ConductorDB.session", lambda *args: {"status": status}
+    )
+    with pytest.raises(expected, match=message):
+        native.send("w", "s", "p", {"send_mode": "queue"}, message_id="m")
     native.delivery.send.assert_not_called()

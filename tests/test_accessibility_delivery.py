@@ -635,3 +635,31 @@ def test_clipboard_transfer_never_overwrites_a_new_copy(pasteboard):
         with pytest.raises(AccessibilityPasteRejected):
             verify()
     assert pasteboard.items == [] and pasteboard.options == [1, 0]
+
+
+def test_background_wait_begins_before_press_and_releases_press_fence(config):
+    from slack_conductor.conductor.accessibility import AccessibilityWaiting
+
+    ax = Composer(config)
+    enabled = ax.enabled
+
+    def wait_after_staging(button):
+        if ax.draft:
+            with closing(sqlite3.connect(config.conductor_db)) as conn, conn:
+                conn.execute("UPDATE sessions SET status='waiting' WHERE id='sid'")
+        return enabled(button)
+
+    ax.enabled = wait_after_staging
+    delivery = AccessibilityDelivery(config, ax, receipt_timeout=0)
+    with pytest.raises(AccessibilityWaiting):
+        delivery.send("wid", "sid", "hello", message_id="logical")
+    assert delivery.attempt_phase("sid", "logical") == "staging"
+    assert ax.draft == "hello" and ax.presses == 0
+
+    ax.enabled = enabled
+    with closing(sqlite3.connect(config.conductor_db)) as conn, conn:
+        conn.execute("UPDATE sessions SET status='idle' WHERE id='sid'")
+    assert delivery.send("wid", "sid", "hello", message_id="logical")["native_message_id"] == (
+        "native"
+    )
+    assert ax.edits == ax.presses == 1

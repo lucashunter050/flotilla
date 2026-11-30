@@ -11,6 +11,7 @@ from .accessibility import (
     AccessibilityPasteRejected,
     AccessibilityRejected,
     AccessibilitySteerExpired,
+    AccessibilityWaiting,
     reveal_url,
 )
 from .db import ConductorDB
@@ -149,6 +150,16 @@ class Desktop:
         if phase == "pressing":
             raise Unconfirmed("Waiting for the original composer send receipt")
         current = ConductorDB.session(self.db, sid)
+        if current["status"] == "waiting":
+            raise Unconfirmed(str(AccessibilityWaiting()))
+        if current["status"] in {
+            "needs_user_input",
+            "needs_user_permission",
+            "needs_plan_response",
+        }:
+            raise Unsupported(
+                "Respond to the pending request in Conductor before sending a message"
+            )
         steer = options.get("send_mode") == "steer"
         if current["status"] == "working" and not steer:
             raise Unconfirmed("Waiting for the current Conductor turn to finish")
@@ -168,6 +179,8 @@ class Desktop:
                 self.delivery.send(wid, sid, prompt, message_id=message_id, steer_turn=steer_turn)
         except (AccessibilityPasteRejected, AccessibilitySteerExpired) as exc:
             raise Unsupported(str(exc)) from exc
+        except AccessibilityWaiting as exc:
+            raise Unconfirmed(str(exc)) from exc
         except AccessibilityRejected as exc:
             if self.delivery.attempt_phase(sid, message_id) == "staging":
                 try:
