@@ -25,7 +25,7 @@ def _open_url(url):
 
     if Inspector.unattended():
         raise AccessibilityRejected("The Mac desktop is unavailable")
-    subprocess.run(["/usr/bin/open", url], check=True, timeout=5)
+    subprocess.run(["/usr/bin/open", "-g", url], check=True, timeout=5)
 
 
 def _marker_paths(root, directory, marker):

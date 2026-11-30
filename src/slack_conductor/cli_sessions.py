@@ -9,7 +9,7 @@ from .cli_config import CLIError
 
 def runtime_for_cli(config):
     """Construct the native runtime only when a session command needs it."""
-    if config.runtime_adapter == "headless":
+    if config.runtime_adapter == "headless" or config.conductor_control == "accessibility":
         from .runtime_local import RuntimeProxy
 
         return RuntimeProxy(config.state_dir)

@@ -19,6 +19,14 @@ class AccessibilityRejected(RuntimeError):
     """The UI operation stopped before pressing Send."""
 
 
+class AccessibilitySteerExpired(AccessibilityRejected):
+    def __init__(self):
+        super().__init__(
+            "The Conductor turn ended before steering. Review the draft in Conductor, "
+            "then send a new message if it is still needed."
+        )
+
+
 class AccessibilityUnconfirmed(Unconfirmed):
     """Send may have executed. Only reconcile the original attempt."""
 
@@ -56,7 +64,9 @@ class _Composer:
             raise AccessibilityRejected("Select the requested Conductor chat before sending")
 
     def _area(self, project_id, wid, sid):
-        if self.app.unattended() or self.app.focused_pid() != self.app.pid:
+        # AX actions target these specific controls. Another foreground app can
+        # keep keyboard focus while we verify Conductor's own selected window.
+        if self.app.unattended():
             return None
         window = self.attr(self.app.app, "AXFocusedWindow")
         if window is None:
@@ -70,8 +80,8 @@ class _Composer:
         url = raw.absoluteString() if hasattr(raw, "absoluteString") else str(raw)
         return candidate if _exact_target(url, project_id, wid, sid) else None
 
-    def view(self, project_id, wid, sid):
-        editor, button, draft, attachments = self._inspect(project_id, wid, sid)
+    def view(self, project_id, wid, sid, *, busy=False):
+        editor, button, draft, attachments = self._inspect(project_id, wid, sid, busy=busy)
         if attachments:
             raise AccessibilityRejected("The Conductor composer has staged attachments")
         return editor, button, draft
@@ -92,7 +102,7 @@ class _Composer:
             raise AccessibilityRejected("The empty Conductor composer has an enabled Send button")
         return editor, marker
 
-    def _inspect(self, project_id, wid, sid):
+    def _inspect(self, project_id, wid, sid, *, busy=False):
         area = self._area(project_id, wid, sid)
         if area is None:
             raise AccessibilityRejected("Conductor focus or selected chat changed")
@@ -117,9 +127,9 @@ class _Composer:
                     attachments.append((element, labels))
                 if any(label.startswith("Send message") for label in labels):
                     buttons.append(element)
-        if len(editors) != 1 or len(buttons) != 1:
+        if len(editors) != 1 or len(buttons) > 1 or (not busy and not buttons):
             raise AccessibilityRejected("Conductor chat has no unique editor and Send button")
-        editor, button = editors[0], buttons[0]
+        editor, button = editors[0], buttons[0] if buttons else None
         draft = self.attr(editor, "AXValue")
         if not isinstance(draft, str):
             raise AccessibilityRejected("Conductor draft could not be read")
@@ -135,7 +145,7 @@ class _Composer:
             label not in ("What do you want to work on?", "Add a follow up")
             or self.attr(editor, "AXDescription") != label
             or draft not in (label, label + "\n")
-            or self.attr(button, "AXEnabled") is not False
+            or (button is not None and self.attr(button, "AXEnabled") is not False)
         ):
             return False
         node = editor
@@ -158,7 +168,7 @@ class _Composer:
         self.app.set(editor, "AXValue", prompt)
 
     def enabled(self, button):
-        return self.attr(button, "AXEnabled") is True
+        return button is not None and self.attr(button, "AXEnabled") is True
 
     def press(self, button):
         self.app.press(button)
@@ -189,13 +199,17 @@ class AccessibilityDelivery:
                     native_message_id TEXT,
                     turn_id TEXT,
                     phase TEXT NOT NULL DEFAULT 'pressing',
+                    expected_turn_id TEXT,
                     UNIQUE (session_id, native_message_id)
                 )
             """)
-            if "phase" not in {row["name"] for row in conn.execute("PRAGMA table_info(attempts)")}:
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(attempts)")}
+            if "phase" not in columns:
                 conn.execute(
                     "ALTER TABLE attempts ADD COLUMN phase TEXT NOT NULL DEFAULT 'pressing'"
                 )
+            if "expected_turn_id" not in columns:
+                conn.execute("ALTER TABLE attempts ADD COLUMN expected_turn_id TEXT")
 
     def _connect(self):
         conn = sqlite3.connect(self.path)
@@ -225,7 +239,7 @@ class AccessibilityDelivery:
             "turn_id": attempt["turn_id"],
         }
 
-    def _target(self, wid, sid):
+    def _target(self, wid, sid, *, turn_id=None):
         workspace = self.db.workspace(wid)
         repos = self.db.query("SELECT id FROM repos WHERE root_path = ?", (str(self.config.repo),))
         session = self.db.session(sid)
@@ -247,8 +261,13 @@ class AccessibilityDelivery:
             raise AccessibilityRejected(
                 "Chat is not a local workspace in the configured repository"
             )
-        if session["status"] != "idle" or session.get("queue_paused_at"):
-            raise AccessibilityRejected("Accessibility delivery requires an idle, unpaused chat")
+        if turn_id is not None:
+            if session["status"] != "working" or self.db.latest_turn(sid) != turn_id:
+                raise AccessibilityRejected("The Conductor turn changed before steering")
+        elif session["status"] != "idle":
+            raise AccessibilityRejected("Accessibility delivery requires an idle chat")
+        if session.get("queue_paused_at"):
+            raise AccessibilityRejected("Accessibility delivery requires an unpaused chat")
         tables = {
             row["name"]
             for row in self.db.query(
@@ -274,19 +293,36 @@ class AccessibilityDelivery:
             raise AccessibilityRejected("The Conductor chat already has queued work")
         return project_id, wid, sid
 
-    def _track(self, wid, sid, message_id, digest, cursor):
+    def _track(self, wid, sid, message_id, digest, cursor, turn_id):
         with closing(self._connect()) as conn, conn:
             conn.execute(
                 "INSERT INTO attempts (message_id, workspace_id, session_id, prompt_digest, "
-                "cursor, phase) VALUES (?, ?, ?, ?, ?, 'staging')",
-                (message_id, wid, sid, digest, cursor),
+                "cursor, phase, expected_turn_id) VALUES (?, ?, ?, ?, ?, 'staging', ?)",
+                (message_id, wid, sid, digest, cursor, turn_id),
             )
 
     def _set_phase(self, message_id, phase):
         with closing(self._connect()) as conn, conn:
             conn.execute("UPDATE attempts SET phase=? WHERE message_id=?", (phase, message_id))
 
-    def _reconcile(self, sid, message_id, prompt, cursor, *, wait=True):
+    def _steer_ended(self, sid, turn_id):
+        latest = self.db.latest_turn(sid)
+        if latest and latest != turn_id:
+            return True
+        if self.db.session(sid)["status"] != "idle":
+            return False
+        return bool(
+            self.db.query(
+                "SELECT 1 FROM session_messages WHERE session_id=? AND turn_id=? AND role='assistant' "
+                "AND CASE WHEN json_valid(content) THEN json_extract(content, '$.type') END='result' "
+                "LIMIT 1",
+                (sid, turn_id),
+            )
+        )
+
+    def _reconcile(
+        self, sid, message_id, prompt, cursor, *, wait=True, turn_id=None, staging=False
+    ):
         deadline = time.monotonic() + self.receipt_timeout
         while True:
             rows = self.db.query(
@@ -295,12 +331,29 @@ class AccessibilityDelivery:
                 "AND role='user' AND content=? LIMIT 2",
                 (sid, cursor, prompt),
             )
+            if (
+                staging
+                and turn_id
+                and not any(
+                    row["turn_id"] == turn_id
+                    and row["sent_at"] is not None
+                    and row["cancelled_at"] is None
+                    for row in rows
+                )
+                and self._steer_ended(sid, turn_id)
+            ):
+                self._set_phase(message_id, "abandoned")
+                raise AccessibilitySteerExpired()
             if len(rows) > 1:
                 raise AccessibilityUnconfirmed("Multiple messages match the Accessibility send")
             if rows and rows[0]["cancelled_at"] is not None:
                 raise AccessibilityUnconfirmed("Conductor cancelled the matching staged message")
             if rows and rows[0]["turn_id"] and rows[0]["sent_at"] is not None:
                 row = rows[0]
+                if turn_id is not None and row["turn_id"] != turn_id:
+                    raise AccessibilityUnconfirmed(
+                        "Conductor delivered the steer to a different turn"
+                    )
                 try:
                     with closing(self._connect()) as conn, conn:
                         conn.execute(
@@ -339,6 +392,20 @@ class AccessibilityDelivery:
             raise ValueError("Accessibility message identity reused with different arguments")
         return attempt
 
+    def _attempt_receipt(self, attempt, prompt, *, wait=False):
+        if attempt["phase"] == "abandoned":
+            raise AccessibilitySteerExpired()
+        sid, message_id = attempt["session_id"], attempt["message_id"]
+        return self.receipt(sid, message_id) or self._reconcile(
+            sid,
+            message_id,
+            prompt,
+            attempt["cursor"],
+            wait=wait and attempt["phase"] == "pressing",
+            turn_id=attempt["expected_turn_id"],
+            staging=attempt["phase"] == "staging",
+        )
+
     def reconcile(self, wid, sid, prompt, *, message_id):
         """Record fresh SQLite evidence without accessing the Conductor UI."""
         digest = hashlib.sha256(prompt.encode()).hexdigest()
@@ -346,37 +413,36 @@ class AccessibilityDelivery:
             attempt = self._matching_attempt(wid, sid, message_id, digest)
             if attempt is None:
                 return None
-            return self.receipt(sid, message_id) or self._reconcile(
-                sid, message_id, prompt, attempt["cursor"], wait=False
-            )
+            return self._attempt_receipt(attempt, prompt)
 
-    def send(self, wid, sid, prompt, *, message_id):
+    def send(self, wid, sid, prompt, *, message_id, steer_turn=None):
         if not message_id or not prompt.strip():
             raise ValueError("Accessibility delivery requires a message ID and nonempty prompt")
         digest = hashlib.sha256(prompt.encode()).hexdigest()
         with self._locked():
             attempt = self._matching_attempt(wid, sid, message_id, digest)
+            turn_id = steer_turn
             if attempt is not None:
                 cursor = attempt["cursor"]
-                receipt = self.receipt(sid, message_id) or self._reconcile(
-                    sid, message_id, prompt, cursor, wait=attempt["phase"] == "pressing"
-                )
+                turn_id = attempt["expected_turn_id"]
+                receipt = self._attempt_receipt(attempt, prompt, wait=True)
                 if receipt:
                     return receipt
             else:
                 with closing(self._connect()) as conn:
                     unresolved = conn.execute(
-                        "SELECT 1 FROM attempts WHERE session_id=? AND native_message_id IS NULL",
+                        "SELECT 1 FROM attempts WHERE session_id=? AND native_message_id IS NULL "
+                        "AND phase IN ('staging','pressing')",
                         (sid,),
                     ).fetchone()
                 if unresolved:
                     raise AccessibilityUnconfirmed("Resolve the previous Accessibility send first")
-            target = self._target(wid, sid)
+            target = self._target(wid, sid, turn_id=turn_id)
             ax = self.ax or _Composer()
             ax.open(*target)
 
             def confirm():
-                return ax.view(*target)
+                return ax.view(*target, busy=True) if turn_id else ax.view(*target)
 
             # AX may append a structural newline. The receipt still requires exact content.
             staged_values = (prompt, prompt + "\n")
@@ -389,15 +455,17 @@ class AccessibilityDelivery:
                 )
             if attempt is None:
                 cursor = self.db.cursor(sid)
-                self._track(wid, sid, message_id, digest, cursor)
+                self._track(wid, sid, message_id, digest, cursor, turn_id)
             if not draft:
-                receipt = self._reconcile(sid, message_id, prompt, cursor, wait=False)
+                receipt = self._reconcile(
+                    sid, message_id, prompt, cursor, wait=False, turn_id=turn_id
+                )
                 if receipt:
                     return receipt
                 ax.enter(editor, prompt, confirm)
             deadline = time.monotonic() + 3
             while True:
-                self._target(wid, sid)
+                self._target(wid, sid, turn_id=turn_id)
                 current, button, draft = confirm()
                 if current == editor and draft in staged_values and ax.enabled(button):
                     break
@@ -409,12 +477,12 @@ class AccessibilityDelivery:
                 ):
                     raise AccessibilityRejected("Conductor did not confirm the staged message")
                 time.sleep(0.1)
-            receipt = self._reconcile(sid, message_id, prompt, cursor, wait=False)
+            receipt = self._reconcile(sid, message_id, prompt, cursor, wait=False, turn_id=turn_id)
             if receipt:
                 return receipt
             self._set_phase(message_id, "pressing")
             try:
-                self._target(wid, sid)
+                self._target(wid, sid, turn_id=turn_id)
                 current, final_button, draft = confirm()
                 if (
                     current != editor
@@ -431,4 +499,4 @@ class AccessibilityDelivery:
             except RuntimeError:
                 # AX may time out after performing the action.
                 pass
-            return self._reconcile(sid, message_id, prompt, cursor)
+            return self._reconcile(sid, message_id, prompt, cursor, turn_id=turn_id)

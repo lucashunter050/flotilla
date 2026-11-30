@@ -86,7 +86,7 @@ def run_client(config, token, stop, *, conductor=None, runtime=None):
     runtime = dispatcher.runtime
     runtime.start(dispatcher.receipts.bindings())
     control = None
-    if config.runtime_adapter == "headless":
+    if config.runtime_adapter == "headless" or config.conductor_control == "accessibility":
         from .runtime_local import RuntimeServer
 
         control = RuntimeServer(config.state_dir, runtime)

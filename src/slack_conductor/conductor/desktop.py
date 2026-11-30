@@ -1,12 +1,19 @@
 """Drive the stock Conductor composer and read its native transcript."""
 
 import subprocess
-from contextlib import contextmanager
+import threading
+from contextlib import contextmanager, nullcontext
 from urllib.parse import parse_qs, urlsplit
 
 from ..runtime import Unsupported
-from .accessibility import AccessibilityDelivery, AccessibilityRejected, reveal_url
+from .accessibility import (
+    AccessibilityDelivery,
+    AccessibilityRejected,
+    AccessibilitySteerExpired,
+    reveal_url,
+)
 from .db import ConductorDB
+from .desktop_models import select_model
 from .journal import Journal, Unconfirmed
 from .models import model_id
 from .native import Conductor, identity
@@ -15,10 +22,13 @@ from .provisioning import AccessibilityProvisioning
 from .session_runtime import ConductorRuntime
 
 
-def _visible_chat(inspector):
+def _visible_chat(inspector, *, composer=False):
     from .inspector import attr
 
-    area = inspector.find(role="AXWebArea")
+    window = attr(inspector.app, "AXFocusedWindow")
+    if window is None:
+        return None
+    area = inspector.find(window, role="AXWebArea")
     if area is None:
         return None
     parsed = urlsplit(str(attr(area, "AXURL") or ""))
@@ -27,7 +37,14 @@ def _visible_chat(inspector):
     sessions = query.get("sessionId", [])
     if (parsed.scheme, parsed.netloc) != ("tauri", "localhost") or len(parts) != 5:
         return None
-    if parts[1] != "project" or parts[3] != "workspace" or query.get("activeTabType") != ["session"] or len(sessions) != 1:
+    if (
+        parts[1] != "project"
+        or parts[3] != "workspace"
+        or query.get("activeTabType") != ["session"]
+        or len(sessions) != 1
+    ):
+        return None
+    if composer and inspector.find(area, role="AXGroup", description="composer") is None:
         return None
     return parts[4], sessions[0]
 
@@ -43,17 +60,22 @@ def selected_chat(wid, sid):
     previous_app = app.focused_pid()
     previous_chat = _visible_chat(app)
     target = (wid, sid)
-    switched = previous_chat != target or previous_app != app.pid
+    switched = previous_chat != target
     try:
         if switched:
-            subprocess.run(["/usr/bin/open", reveal_url(wid, sid)], check=True, timeout=5)
-            app.wait(lambda: _visible_chat(app) == target and app.focused_pid() == app.pid,
-                     "Conductor did not select the requested chat", timeout=6)
+            subprocess.run(["/usr/bin/open", "-g", reveal_url(wid, sid)], check=True, timeout=5)
+        app.wait(
+            lambda: _visible_chat(app, composer=True) == target,
+            "Conductor did not load the requested chat composer",
+            timeout=8,
+        )
         yield
     finally:
-        if switched and app.focused_pid() == app.pid and _visible_chat(app) == target:
+        if switched and _visible_chat(app) == target:
             if previous_chat and previous_chat != target:
-                subprocess.run(["/usr/bin/open", reveal_url(*previous_chat)], timeout=5, check=False)
+                subprocess.run(
+                    ["/usr/bin/open", "-g", reveal_url(*previous_chat)], timeout=5, check=False
+                )
             if previous_app and previous_app != app.pid:
                 app.activate(previous_app, only_if=app.pid)
 
@@ -69,8 +91,12 @@ class DesktopDB(ConductorDB):
         return super().pickup_message(sid, receipt["native_message_id"] if receipt else message_id)
 
     def session(self, sid):
+        from .desktop_state import persisted_idle
+
         row = super().session(sid)
-        return self.activity.snapshot(row)
+        return self.activity.snapshot(
+            row, persisted=lambda current: persisted_idle(self, row, current)
+        )
 
 
 class Desktop:
@@ -86,6 +112,8 @@ class Desktop:
         self.provision = AccessibilityProvisioning(config)
         self.db = DesktopDB(config.conductor_db, self.delivery, DesktopActivity())
         self.legacy = Journal(config.state_dir / "native.sqlite")
+        # Slack and the local CLI can call this runtime from different threads.
+        self.composer_lock = threading.Lock()
 
     def ready(self):
         import ApplicationServices as AX
@@ -102,33 +130,61 @@ class Desktop:
         old_id = identity("workspace:" + key)
         if self.legacy.command("create:" + old_id):
             raise Unconfirmed("A workspace creation is already recorded on the native transport")
-        result = self.provision.create(key)
+        with self.composer_lock:
+            result = self.provision.create(key)
         return self.validate(result["workspace_id"], result["session_id"])
 
     def send(self, wid, sid, prompt, options, *, message_id):
         self.validate(wid, sid)
-        if self.db.pickup_message(sid, message_id):
+        try:
+            receipt = self.delivery.reconcile(wid, sid, prompt, message_id=message_id)
+        except AccessibilitySteerExpired as exc:
+            raise Unsupported(str(exc)) from exc
+        if receipt or self.db.pickup_message(sid, message_id):
             return ""
         if self.legacy.command("send:" + message_id):
             raise Unconfirmed("A native send already owns this message")
+        phase = self.delivery.attempt_phase(sid, message_id)
+        if phase == "pressing":
+            raise Unconfirmed("Waiting for the original composer send receipt")
         current = ConductorDB.session(self.db, sid)
-        if current["status"] != "idle":
-            raise Unsupported("The Conductor composer can accept a follow-up once the chat is idle")
+        steer = options.get("send_mode") == "steer"
+        if current["status"] == "working" and not steer:
+            raise Unconfirmed("Waiting for the current Conductor turn to finish")
+        if current["status"] not in {"idle", "working"}:
+            raise Unsupported("The Conductor composer cannot send in this chat state")
+        steer_turn = self.db.latest_turn(sid) if current["status"] == "working" else None
+        if current["status"] == "working" and not steer_turn:
+            raise Unconfirmed("Conductor has no identifiable active turn")
         desired = model_id(options["model"])
-        if desired and desired != current["model"] and not self.db.has_user_messages(sid):
-            raise Unsupported(f"The new chat opened with {current['model']}. Select the requested model in Conductor before sending.")
+        fresh = not self.db.has_user_messages(sid)
+        warning = "" if current["model"] == desired else f"Session is using {current['model']}"
         try:
-            with selected_chat(wid, sid):
+            with self.composer_lock, nullcontext() if phase else selected_chat(wid, sid):
                 self.provision.prepare_first_delivery(wid, sid)
-                self.delivery.send(wid, sid, prompt, message_id=message_id)
-        except AccessibilityRejected as exc:
+                if fresh and not phase:
+                    warning = select_model(self.config, wid, sid, options)
+                self.delivery.send(wid, sid, prompt, message_id=message_id, steer_turn=steer_turn)
+        except AccessibilitySteerExpired as exc:
             raise Unsupported(str(exc)) from exc
-        return "" if current["model"] == desired else f"Session is using {current['model']}"
+        except AccessibilityRejected as exc:
+            if self.delivery.attempt_phase(sid, message_id) == "staging":
+                try:
+                    if self.delivery.reconcile(wid, sid, prompt, message_id=message_id):
+                        return warning
+                except AccessibilitySteerExpired as expired:
+                    raise Unsupported(str(expired)) from expired
+                # A focused user can change tabs during an attempted edit. Future
+                # retries may reconcile or finish it, but never reclaim focus.
+                raise Unconfirmed(str(exc)) from exc
+            raise Unsupported(str(exc)) from exc
+        return warning
 
     def reveal(self, wid, sid, *, command_id=None):
         self.validate(wid, sid)
         url = reveal_url(wid, sid)
-        subprocess.run(["/usr/bin/open", url], check=True, timeout=5)
+        with self.composer_lock:
+            subprocess.run(["/usr/bin/open", url], check=True, timeout=5)
         return {"url": url}
 
     def archive(self, wid, sid, *, command_id=None):
@@ -141,8 +197,12 @@ class DesktopRuntime(ConductorRuntime):
 
     def probe(self):
         probe = super().probe()
-        probe["capabilities"].update(steer=False, queue=False, close_session=False)
-        probe["configuration"] = {"models": [], "effort": False, "fast": False}
+        probe["capabilities"].update(steer=True, queue=True, close_session=False)
+        probe["configuration"] = {
+            "models": list(self.config.models.values()),
+            "effort": False,
+            "fast": False,
+        }
         probe["configuration_policy"] = "desktop_session_settings"
         probe["response_kinds"] = []
         return probe

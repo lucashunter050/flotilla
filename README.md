@@ -40,7 +40,7 @@ The tokens must lead the prompt, after an optional bot mention. Model, effort, a
 
 If Conductor cannot save a checkpoint during `[close]`, the workspace stays open. After checking the worktree, send a new `[close]` to retry the safe archive.
 
-On a Mac, Flotilla calls Conductor’s native services for session operations. The Slack thread stays bound to its session while you navigate in Conductor. Inspector opens briefly during startup or reconnection to attach the native dispatcher. Accessibility permission is needed for that bootstrap. Prompts go through the dispatcher. Headless workers use the Claude and Codex CLIs directly.
+On Conductor 0.100, the Mac client can send through the desktop composer using macOS Accessibility. Each Slack thread stays bound to its native Conductor chat. Earlier builds can use the native dispatcher. Headless workers use the Claude and Codex CLIs directly. [Mac setup](docs/connect-client.md#pair-a-mac)
 
 ## Recovery and diagnostics
 

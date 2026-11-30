@@ -8,6 +8,7 @@ import pytest
 from slack_conductor.conductor.accessibility import (
     AccessibilityDelivery,
     AccessibilityRejected,
+    AccessibilitySteerExpired,
     AccessibilityUnconfirmed,
     _Composer,
     _exact_target,
@@ -44,11 +45,11 @@ def config(tmp_path):
     return config
 
 
-def add_message(config, native_id="native", sid="sid", prompt="hello"):
+def add_message(config, native_id="native", sid="sid", prompt="hello", turn_id="turn"):
     with closing(sqlite3.connect(config.conductor_db)) as conn, conn:
         conn.execute(
-            "INSERT INTO session_messages VALUES (?, ?, 'user', ?, 'now', 'turn', NULL)",
-            (native_id, sid, prompt),
+            "INSERT INTO session_messages VALUES (?, ?, 'user', ?, 'now', ?, NULL)",
+            (native_id, sid, prompt, turn_id),
         )
 
 
@@ -63,29 +64,33 @@ class Composer:
         self.action_error = False
         self.views = 0
         self.move_at = None
+        self.on_enter = lambda: None
+        self.turn_id = "turn"
 
     def open(self, *target):
         assert target == ("repo", "wid", "sid")
 
-    def view(self, *target):
+    def view(self, *target, busy=False):
         self.views += 1
         if self.views == self.move_at or target != self.target:
             raise AccessibilityRejected("focus or tab switched")
-        return "editor", "send", self.draft
+        return "editor", ("send" if self.draft or not busy else None), self.draft
 
     def enter(self, editor, prompt, confirm):
-        assert confirm() == (editor, "send", "")
+        current, _, draft = confirm()
+        assert current == editor and draft == ""
         self.edits += 1
         self.draft = prompt
+        self.on_enter()
 
     def enabled(self, button):
-        return bool(self.draft)
+        return button == "send" and bool(self.draft)
 
     def press(self, button):
         assert button == "send"
         self.presses += 1
         if self.record:
-            add_message(self.config)
+            add_message(self.config, turn_id=self.turn_id)
         if self.action_error:
             raise RuntimeError("AX timed out after performing the action")
 
@@ -341,3 +346,132 @@ def test_crash_after_press_fence_leaves_attempt_unconfirmed(config):
             "wid", "sid", "hello", message_id="logical"
         )
     assert ax.edits == 1 and ax.presses == 0
+
+
+def test_busy_composer_can_stage_when_only_stop_exists():
+    label = "Add a follow up"
+    elements = {
+        "composer": {"AXRole": "AXGroup", "AXDescription": "composer"},
+        "editor": {
+            "AXRole": "AXTextArea",
+            "AXTitle": label,
+            "AXDescription": label,
+            "AXValue": label + "\n",
+            "AXChildren": ["placeholder"],
+        },
+        "placeholder": {"AXRole": "AXStaticText", "AXValue": label},
+        "stop": {"AXRole": "AXButton", "AXEnabled": True},
+    }
+    composer = _Composer.__new__(_Composer)
+    composer._area = lambda *target: "area"
+    composer.attr = lambda name, key: elements[name].get(key)
+    composer.walk = lambda root: elements if root == "area" else tuple(elements)[1:]
+    assert composer.view("repo", "wid", "sid", busy=True) == ("editor", None, "")
+    elements["editor"]["AXValue"] = "staged"
+    elements["send"] = {"AXRole": "AXButton", "AXTitle": "Send message ↵", "AXEnabled": True}
+    assert composer.view("repo", "wid", "sid", busy=True) == ("editor", "send", "staged")
+
+
+def start_turn(config):
+    add_message(config, "initial", prompt="running", turn_id="active")
+    with closing(sqlite3.connect(config.conductor_db)) as conn, conn:
+        conn.execute("UPDATE sessions SET status='working' WHERE id='sid'")
+
+
+def test_steer_uses_active_turn_and_replays_receipt(config):
+    start_turn(config)
+    ax = Composer(config)
+    ax.turn_id = "active"
+    delivery = AccessibilityDelivery(config, ax, receipt_timeout=0)
+    args = {"message_id": "steer", "steer_turn": "active"}
+    receipt = delivery.send("wid", "sid", "hello", **args)
+    assert receipt["turn_id"] == "active"
+    assert delivery.send("wid", "sid", "hello", **args) == receipt
+    assert ax.presses == 1
+
+
+@pytest.mark.parametrize("manual_before_reconcile", [False, True])
+def test_staged_steer_expires_without_touching_draft_or_blocking_new_message(
+    config, manual_before_reconcile
+):
+    start_turn(config)
+    ax = Composer(config)
+    ax.move_at = 3
+    delivery = AccessibilityDelivery(config, ax, receipt_timeout=0)
+    with pytest.raises(AccessibilityRejected, match="switched"):
+        delivery.send("wid", "sid", "hello", message_id="steer", steer_turn="active")
+    with closing(sqlite3.connect(config.conductor_db)) as conn, conn:
+        conn.execute("UPDATE sessions SET status='idle' WHERE id='sid'")
+    # An idle flag can appear after a reload. It is insufficient by itself.
+    assert delivery.reconcile("wid", "sid", "hello", message_id="steer") is None
+    if manual_before_reconcile:
+        add_message(config, "manual", prompt="hello", turn_id="replacement")
+    else:
+        with closing(sqlite3.connect(config.conductor_db)) as conn, conn:
+            conn.execute(
+                "INSERT INTO session_messages VALUES "
+                "('result', 'sid', 'assistant', ?, 'now', 'active', NULL)",
+                ('{"type":"result"}',),
+            )
+    with pytest.raises(AccessibilitySteerExpired, match="Review the draft"):
+        delivery.reconcile("wid", "sid", "hello", message_id="steer")
+    assert delivery.attempt_phase("sid", "steer") == "abandoned"
+    assert ax.draft == "hello" and ax.edits == 1 and ax.presses == 0
+
+    if not manual_before_reconcile:
+        add_message(config, "manual", prompt="hello", turn_id="replacement")
+    restarted = AccessibilityDelivery(config, ax, receipt_timeout=0)
+    with pytest.raises(AccessibilitySteerExpired, match="Review the draft"):
+        restarted.send("wid", "sid", "hello", message_id="steer")
+    assert restarted.receipt("sid", "steer") is None
+    with pytest.raises(AccessibilityRejected, match="unsent draft"):
+        restarted.send("wid", "sid", "hello", message_id="new")
+    ax.draft = ""
+    assert restarted.send("wid", "sid", "hello", message_id="new")["native_message_id"] == (
+        "native"
+    )
+    assert ax.edits == 2 and ax.presses == 1
+
+
+def test_steer_receipt_on_other_turn_stays_unconfirmed(config):
+    start_turn(config)
+    ax = Composer(config)
+    ax.turn_id = "other"
+    delivery = AccessibilityDelivery(config, ax, receipt_timeout=0)
+    for _ in range(2):
+        with pytest.raises(AccessibilityUnconfirmed, match="different turn"):
+            delivery.send("wid", "sid", "hello", message_id="steer", steer_turn="active")
+    assert delivery.receipt("sid", "steer") is None
+    assert ax.presses == 1
+
+
+def test_staged_steer_reconciles_same_turn_manual_send_before_expiry(config):
+    start_turn(config)
+    ax = Composer(config)
+    ax.move_at = 3
+    delivery = AccessibilityDelivery(config, ax, receipt_timeout=0)
+    with pytest.raises(AccessibilityRejected, match="switched"):
+        delivery.send("wid", "sid", "hello", message_id="steer", steer_turn="active")
+    add_message(config, "manual", prompt="hello", turn_id="active")
+    with closing(sqlite3.connect(config.conductor_db)) as conn, conn:
+        conn.execute("UPDATE sessions SET status='idle' WHERE id='sid'")
+    assert delivery.reconcile("wid", "sid", "hello", message_id="steer")["native_message_id"] == (
+        "manual"
+    )
+    assert ax.presses == 0
+
+
+def test_pressed_steer_never_releases_ownership_after_turn_changes(config):
+    start_turn(config)
+    ax = Composer(config)
+    ax.record = False
+    delivery = AccessibilityDelivery(config, ax, receipt_timeout=0)
+    with pytest.raises(AccessibilityUnconfirmed):
+        delivery.send("wid", "sid", "hello", message_id="steer", steer_turn="active")
+    add_message(config, "manual", prompt="hello", turn_id="replacement")
+    with pytest.raises(AccessibilityUnconfirmed, match="different turn"):
+        delivery.reconcile("wid", "sid", "hello", message_id="steer")
+    assert delivery.attempt_phase("sid", "steer") == "pressing"
+    with pytest.raises(AccessibilityUnconfirmed, match="previous"):
+        delivery.send("wid", "sid", "hello", message_id="new")
+    assert ax.presses == 1

@@ -11,7 +11,13 @@ def sidebar_statuses():
     from .inspector import Inspector, attr
 
     inspector = Inspector()
-    inspector.connect()
+    import ApplicationServices as AX
+
+    current = incarnation()
+    if not current or not AX.AXIsProcessTrusted():
+        return {}
+    inspector.pid = int(current.split(":", 1)[0])
+    inspector.app = AX.AXUIElementCreateApplication(inspector.pid)
     if inspector.unattended():
         return {}
     window = inspector.window()
@@ -27,13 +33,24 @@ def sidebar_statuses():
         if role == "AXLink":
             url = urlsplit(str(attr(element, "AXURL") or ""))
             parts = url.path.split("/")
-            if url.scheme == "tauri" and url.netloc == "localhost" and len(parts) == 5 and parts[1] == "project" and parts[3] == "workspace":
+            if (
+                url.scheme == "tauri"
+                and url.netloc == "localhost"
+                and len(parts) == 5
+                and parts[1] == "project"
+                and parts[3] == "workspace"
+            ):
                 icons = list(attr(element, "AXChildren") or [])
                 labels = set()
                 while icons:
                     icon = icons.pop()
                     if attr(icon, "AXRole") == "AXImage":
-                        labels.update(label.strip() for label in str(attr(icon, "AXDescription") or attr(icon, "AXTitle") or "").split(";"))
+                        labels.update(
+                            label.strip()
+                            for label in str(
+                                attr(icon, "AXDescription") or attr(icon, "AXTitle") or ""
+                            ).split(";")
+                        )
                     else:
                         icons.extend(attr(icon, "AXChildren") or [])
                 statuses[parts[4]] = labels
@@ -58,7 +75,7 @@ class DesktopActivity:
         self.statuses = {}
         self.refresh_at = 0
 
-    def snapshot(self, session):
+    def snapshot(self, session, *, persisted=None):
         current = self.process()
         with self.lock:
             now = self.clock()
@@ -73,16 +90,43 @@ class DesktopActivity:
         status = session["status"]
         if current and labels:
             if status == "working" or "Working" in labels:
-                return {**session, "status": "working", "runtime": {"activity": "working", "instance_id": current}}
+                return {
+                    **session,
+                    "status": "working",
+                    "runtime": {"activity": "working", "instance_id": current},
+                }
             if "Waiting for background tasks" in labels:
-                return {**session, "status": "waiting", "runtime": {"activity": "waiting", "instance_id": current}}
+                return {
+                    **session,
+                    "status": "waiting",
+                    "runtime": {"activity": "waiting", "instance_id": current},
+                }
             if status in {"needs_user_input", "needs_user_permission", "needs_plan_response"}:
                 return session
             # Conductor combines live activity, git state and unread in the
             # accessible image label. Only an entirely resting label set counts.
-            resting = {"Ready", "Unread", "Local workspace", "Merged", "In merge queue",
-                       "Ready to merge", "Draft pull request", "Merge conflict", "Checks failing",
-                       "Checks running", "Pull request open"}
+            resting = {
+                "Ready",
+                "Unread",
+                "Local workspace",
+                "Merged",
+                "In merge queue",
+                "Ready to merge",
+                "Draft pull request",
+                "Merge conflict",
+                "Checks failing",
+                "Checks running",
+                "Pull request open",
+            }
             if status == "idle" and labels <= resting:
                 return {**session, "runtime": {"activity": "idle", "instance_id": current}}
+        if (
+            current
+            and not labels
+            and status == "idle"
+            and persisted is not None
+            and persisted(current)
+            and self.process() == current
+        ):
+            return {**session, "runtime": {"activity": "idle", "instance_id": current}}
         return {**session, "status": "reconnecting"}

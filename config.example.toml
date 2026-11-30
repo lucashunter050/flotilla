@@ -4,6 +4,8 @@ remote_token_file = "remote.token"
 repo = "~/src/project"
 workspace_root = "~/conductor/workspaces/project"
 conductor_db = "~/Library/Application Support/com.conductor.app/conductor.db"
+# On Conductor 0.100, use the desktop composer.
+# conductor_control = "accessibility"
 state_dir = "~/Library/Application Support/slack-conductor"
 model = "Fable 5.2"
 effort = "high"

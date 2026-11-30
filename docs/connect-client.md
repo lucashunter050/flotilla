@@ -20,11 +20,16 @@ Send the displayed `connect <code>` in a direct message to Flotilla from your ow
 
 ```sh
 uv run flotilla --root "$HOME/.config/flotilla" client connect --check
+```
+
+For Conductor 0.100, add `conductor_control = "accessibility"` at the top of `~/.config/flotilla/config.toml` before starting the service. Keep Conductor open and the Mac unlocked for Slack sends. Then install and check the client.
+
+```sh
 uv run flotilla --root "$HOME/.config/flotilla" client install
 uv run flotilla --root "$HOME/.config/flotilla" doctor
 ```
 
-The client starts at login. Allow its Python interpreter under macOS System Settings → Privacy & Security → Accessibility if the native attachment check requests it. For a custom Conductor workspace location, pass `--workspace-root /path/to/workspaces` during pairing. Flotilla uses that directory to validate workspaces.
+The client starts at login. Allow its Python interpreter under macOS System Settings → Privacy & Security → Accessibility. For a custom Conductor workspace location, pass `--workspace-root /path/to/workspaces` during pairing. Flotilla uses that directory to validate workspaces.
 
 ## Pair a headless Daytona client
 
@@ -72,3 +77,11 @@ DM `profiles` to list your clients, `default <profile>` to choose the default fo
 ```
 
 Steering sends your correction to the running native turn. Queueing saves a separate turn to run afterward. Headless clients support both modes. Interactive session attachment and approval replies require Conductor.
+
+## Mac desktop composer
+
+On Conductor 0.100, set `conductor_control = "accessibility"` in the Mac client's `config.toml` and restart the Flotilla client. Grant Accessibility access to the interpreter running the Flotilla service. Keep the Mac unlocked with Conductor open. Use your existing Slack profile and thread links.
+
+This mode opens the intended native chat for a send and can briefly bring Conductor forward. It verifies the workspace, chat, draft and native message receipt. Reading progress does not navigate the desktop. If you change chats while a message is being staged, select the intended chat to allow the recorded send to finish. Flotilla preserves unrelated drafts. New workspaces use Conductor's normal [async plan link](https://www.conductor.build/docs/reference/deep-links).
+
+Ordinary Slack follow-ups use Conductor’s Send button to steer the running turn. Conductor may hold a follow-up until the agent can read it. Prefix a message with `[queue]` to have Flotilla hold it until the running turn finishes. If a turn ends while a steer is being staged, check the draft in Conductor before sending it as a new turn. Approvals, stopping and archiving run in Conductor itself. A collapsed sidebar can delay Slack’s completion status until the workspace is visible again.
