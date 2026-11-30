@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import os
+import re
 import sqlite3
 import time
 from contextlib import closing, contextmanager
@@ -17,6 +18,14 @@ from .journal import Unconfirmed
 
 class AccessibilityRejected(RuntimeError):
     """The UI operation stopped before pressing Send."""
+
+
+class AccessibilityPasteRejected(AccessibilityRejected):
+    def __init__(self):
+        super().__init__(
+            "Flotilla could not safely use the Mac clipboard. Copy ordinary text, inspect "
+            "the Conductor draft, and send a new message if needed."
+        )
 
 
 class AccessibilitySteerExpired(AccessibilityRejected):
@@ -45,6 +54,63 @@ def _exact_target(url, project_id, wid, sid):
         and query.get("activeTabType") == ["session"]
         and query.get("sessionId") == [sid]
     )
+
+
+@contextmanager
+def _clipboard_text(text):
+    from AppKit import (
+        NSPasteboard,
+        NSPasteboardContentsCurrentHostOnly,
+        NSPasteboardItem,
+        NSPasteboardTypeString,
+    )
+
+    board = NSPasteboard.generalPasteboard()
+    initial = board.changeCount()
+    protected = {
+        "org.nspasteboard.ConcealedType",
+        "org.nspasteboard.TransientType",
+        "com.agilebits.onepassword",
+        "com.typeit4me.clipping",
+        "de.petermaurer.TransientPasteboardType",
+    }
+    existing = [(item, tuple(item.types())) for item in board.pasteboardItems() or []]
+    if any(protected.intersection(kinds) for _, kinds in existing):
+        raise AccessibilityPasteRejected()
+    previous = []
+    for item, kinds in existing:
+        snapshot = NSPasteboardItem.alloc().init()
+        for kind in kinds:
+            data = item.dataForType_(kind)
+            if data is None or not snapshot.setData_forType_(data, kind):
+                raise AccessibilityPasteRejected()
+        previous.append(snapshot)
+    value = NSPasteboardItem.alloc().init()
+    if not (
+        value.setString_forType_(text, NSPasteboardTypeString)
+        and value.setData_forType_(b"", "org.nspasteboard.ConcealedType")
+        and value.setData_forType_(b"", "org.nspasteboard.TransientType")
+    ):
+        raise AccessibilityPasteRejected()
+    if board.changeCount() != initial:
+        raise AccessibilityPasteRejected()
+    owned = board.prepareForNewContentsWithOptions_(NSPasteboardContentsCurrentHostOnly)
+
+    def verify():
+        if board.changeCount() != owned:
+            raise AccessibilityPasteRejected()
+
+    try:
+        verify()
+        if not board.writeObjects_([value]):
+            raise AccessibilityPasteRejected()
+        verify()
+        yield verify
+    finally:
+        if board.changeCount() == owned:
+            restored = board.prepareForNewContentsWithOptions_(NSPasteboardContentsCurrentHostOnly)
+            if previous and board.changeCount() == restored and not board.writeObjects_(previous):
+                raise AccessibilityPasteRejected()
 
 
 class _Composer:
@@ -165,7 +231,59 @@ class _Composer:
         current, _, draft = confirm()
         if current != editor or draft:
             raise AccessibilityRejected("Conductor editor or draft changed")
-        self.app.set(editor, "AXValue", prompt)
+        if "\n" not in prompt:
+            self.app.set(editor, "AXValue", prompt)
+            return None
+        return self._paste(editor, prompt, confirm)
+
+    def _paste(self, editor, prompt, confirm):
+        previous = self.app.focused_pid()
+        if previous is None:
+            raise AccessibilityRejected("The foreground Mac app could not be verified")
+        try:
+            if previous != self.app.pid:
+                self.app.activate(self.app.pid, only_if=previous)
+            if self.app.focused_pid() != self.app.pid:
+                raise AccessibilityRejected("Conductor is not foreground for paste")
+            self.app.set(editor, "AXFocused", True)
+
+            def verify_editor():
+                current, _, draft = confirm()
+                if (
+                    current != editor
+                    or draft
+                    or not self.attr(editor, "AXFocused")
+                    or self.app.focused_pid() != self.app.pid
+                ):
+                    raise AccessibilityRejected("Conductor editor or focus changed before paste")
+
+            verify_editor()
+            bar = self.attr(self.app.app, "AXMenuBar")
+            edit = self.app.find(bar, role="AXMenuBarItem", title="Edit") if bar else None
+            paste = self.app.find(edit, role="AXMenuItem", title="Paste") if edit else None
+            if paste is None:
+                raise AccessibilityRejected("Conductor does not expose the native Paste control")
+            projection = re.sub(r"\n{2,}", "\n", prompt)
+            allowed = (prompt, prompt + "\n", projection, projection + "\n")
+
+            def pasted():
+                current, button, draft = confirm()
+                if current != editor or (draft and draft not in allowed):
+                    raise AccessibilityRejected("Conductor did not preserve the pasted text")
+                return draft if self.enabled(button) else None
+
+            with _clipboard_text(prompt) as verify_clipboard:
+                verify_editor()
+                verify_clipboard()
+                self.app.press(paste)
+                draft = self.app.wait(
+                    pasted, AccessibilityRejected("Conductor did not confirm the native paste")
+                )
+                verify_clipboard()
+                return draft
+        finally:
+            if previous != self.app.pid and self.app.focused_pid() == self.app.pid:
+                self.app.activate(previous, only_if=self.app.pid)
 
     def enabled(self, button):
         return button is not None and self.attr(button, "AXEnabled") is True
@@ -395,6 +513,8 @@ class AccessibilityDelivery:
     def _attempt_receipt(self, attempt, prompt, *, wait=False):
         if attempt["phase"] == "abandoned":
             raise AccessibilitySteerExpired()
+        if attempt["phase"] == "paste_rejected":
+            raise AccessibilityPasteRejected()
         sid, message_id = attempt["session_id"], attempt["message_id"]
         return self.receipt(sid, message_id) or self._reconcile(
             sid,
@@ -418,6 +538,8 @@ class AccessibilityDelivery:
     def send(self, wid, sid, prompt, *, message_id, steer_turn=None):
         if not message_id or not prompt.strip():
             raise ValueError("Accessibility delivery requires a message ID and nonempty prompt")
+        if prompt != prompt.strip():
+            raise AccessibilityRejected("Conductor strips outer whitespace from composer messages")
         digest = hashlib.sha256(prompt.encode()).hexdigest()
         with self._locked():
             attempt = self._matching_attempt(wid, sid, message_id, digest)
@@ -462,7 +584,14 @@ class AccessibilityDelivery:
                 )
                 if receipt:
                     return receipt
-                ax.enter(editor, prompt, confirm)
+                try:
+                    pasted = ax.enter(editor, prompt, confirm)
+                except AccessibilityPasteRejected:
+                    self._set_phase(message_id, "paste_rejected")
+                    raise
+                if pasted is not None:
+                    # Only this uninterrupted attempt owns a lossy AX projection.
+                    staged_values = (pasted,)
             deadline = time.monotonic() + 3
             while True:
                 self._target(wid, sid, turn_id=turn_id)
