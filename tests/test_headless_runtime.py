@@ -276,9 +276,190 @@ def test_create_queue_resume_and_archive(tmp_path, monkeypatch, engine):
         runtime.observe(sid, view="snapshot")["snapshot"]["configuration"]["requested"]["model"]
         == "chosen"
     )
-    assert runtime.close_session("close-1", sid)["state"] == "archived"
-    assert Path(runtime.describe(sid)["path"]).is_dir()
-    runtime.shutdown()
+    try:
+        archived = runtime.close_session("close-1", sid)
+        assert archived == {"session_id": sid, "state": "archived"}
+        assert runtime.close_session("close-1", sid) == archived
+        assert not Path(runtime.describe(sid)["path"]).exists()
+        assert runtime.observe(sid, view="events", limit=2)["events"] == observed["events"]
+    finally:
+        runtime.shutdown()
+
+
+@pytest.mark.parametrize("change", ["tracked", "untracked", "ignored", "assume-unchanged"])
+def test_archive_retains_local_work(tmp_path, change):
+    config, _ = _fixture(tmp_path)
+    runtime = HeadlessRuntime(config)
+    sid = runtime.create("create", {})["session_id"]
+    path = Path(runtime.describe(sid)["path"])
+    if change == "ignored":
+        (config.repo / ".git" / "info" / "exclude").write_text(".env\n")
+        changed = path / ".env"
+    elif change == "untracked":
+        changed = path / "report.txt"
+    else:
+        changed = path / "README.md"
+    if change == "assume-unchanged":
+        subprocess.run(
+            ["git", "-C", str(path), "update-index", "--assume-unchanged", changed.name],
+            check=True,
+        )
+    changed.write_text("local work\n")
+    result = runtime.close_session("close", sid)
+    assert result["state"] == "archived"
+    assert "Worktree retained" in result["warning"]
+    assert changed.read_text() == "local work\n"
+
+
+def test_archive_preserves_detached_commit(tmp_path):
+    config, _ = _fixture(tmp_path)
+    runtime = HeadlessRuntime(config)
+    sid = runtime.create("create", {})["session_id"]
+    path = Path(runtime.describe(sid)["path"])
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(path),
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "session work",
+        ],
+        check=True,
+    )
+    head = subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"])
+    assert "warning" not in runtime.close_session("close", sid)
+    assert not path.exists()
+    assert (
+        subprocess.check_output(
+            ["git", "-C", str(config.repo), "rev-parse", f"refs/flotilla/archives/{sid}"]
+        )
+        == head
+    )
+
+
+@pytest.mark.parametrize("edited", [False, True])
+def test_archive_recognizes_provisioned_env_copy(tmp_path, edited):
+    config, _ = _fixture(tmp_path)
+    config.archive_env_source = tmp_path / "canonical.env"
+    config.archive_env_source.write_text("canonical\n")
+    (config.repo / ".git" / "info" / "exclude").write_text(".env\n")
+    runtime = HeadlessRuntime(config)
+    sid = runtime.create("create", {})["session_id"]
+    path = Path(runtime.describe(sid)["path"])
+    (path / ".env").write_text("edited\n" if edited else "canonical\n")
+    result = runtime.close_session("close", sid)
+    assert ("warning" in result) is edited
+    assert path.exists() is edited
+    assert config.archive_env_source.read_text() == "canonical\n"
+
+
+@pytest.mark.parametrize("cache_kind", ["allowed", "other", "symlink", "nested-repo"])
+def test_archive_recognizes_opted_in_ignored_cache_directory(tmp_path, cache_kind):
+    config, _ = _fixture(tmp_path)
+    config.archive_cache_dirs = ["node_modules"]
+    (config.repo / ".git" / "info" / "exclude").write_text("node_modules\nother-cache\n")
+    runtime = HeadlessRuntime(config)
+    sid = runtime.create("create", {})["session_id"]
+    path = Path(runtime.describe(sid)["path"])
+    cache = path / "nested" / ("other-cache" if cache_kind == "other" else "node_modules")
+    cache.parent.mkdir()
+    if cache_kind == "symlink":
+        cache.symlink_to(config.repo, target_is_directory=True)
+    else:
+        cache.mkdir()
+        (cache / "generated").write_text("package\n")
+        if cache_kind == "nested-repo":
+            subprocess.run(["git", "init", "-q", str(cache / "local")], check=True)
+    result = runtime.close_session("close", sid)
+    assert ("warning" in result) is (cache_kind != "allowed")
+    assert path.exists() is (cache_kind != "allowed")
+    assert (config.repo / "README.md").is_file()
+
+
+def test_archive_retains_worktree_with_nested_linux_mount(tmp_path, monkeypatch):
+    config, _ = _fixture(tmp_path)
+    runtime = HeadlessRuntime(config)
+    sid = runtime.create("create", {})["session_id"]
+    path = Path(runtime.describe(sid)["path"])
+    mount = os.fsencode(path.resolve() / "directory with spaces").replace(b" ", rb"\040")
+    read_bytes = Path.read_bytes
+
+    def read_mountinfo(self):
+        if self == Path("/proc/self/mountinfo"):
+            return b"42 1 0:25 / / rw - overlay overlay rw\n" + (
+                b"43 42 0:25 /shared " + mount + b" rw - overlay overlay rw\n"
+            )
+        return read_bytes(self)
+
+    monkeypatch.setattr("slack_conductor.headless.archive.sys.platform", "linux")
+    monkeypatch.setattr(Path, "read_bytes", read_mountinfo)
+    result = runtime.close_session("close", sid)
+    assert "mount point" in result["warning"]
+    assert path.is_dir()
+
+
+def test_archive_recognizes_ignored_cache_children(tmp_path):
+    config, _ = _fixture(tmp_path)
+    config.archive_cache_dirs = [".ruff_cache"]
+    runtime = HeadlessRuntime(config)
+    sid = runtime.create("create", {})["session_id"]
+    path = Path(runtime.describe(sid)["path"])
+    cache = path / ".ruff_cache"
+    cache.mkdir()
+    (cache / ".gitignore").write_text("*\n")
+    (cache / "CACHEDIR.TAG").write_text("cache marker\n")
+    (cache / "version").mkdir()
+    (cache / "version" / "entry").write_text("cache data\n")
+    assert "warning" not in runtime.close_session("close", sid)
+    assert not path.exists()
+
+
+def test_archive_retains_checkout_with_another_worktree_gitfile(tmp_path):
+    config, _ = _fixture(tmp_path)
+    runtime = HeadlessRuntime(config)
+    sid = runtime.create("create", {})["session_id"]
+    other = runtime.create("other", {})["session_id"]
+    path = Path(runtime.describe(sid)["path"])
+    other_path = Path(runtime.describe(other)["path"])
+    (path / ".git").write_bytes((other_path / ".git").read_bytes())
+    result = runtime.close_session("close", sid)
+    assert "Git registration" in result["warning"]
+    assert path.is_dir()
+    assert other_path.is_dir()
+
+
+def test_archive_stops_the_active_worker_before_reclaiming(tmp_path, monkeypatch):
+    config, calls = _fixture(tmp_path)
+    monkeypatch.setenv("HEADLESS_CALLS", str(calls))
+    runtime = HeadlessRuntime(config)
+    sid = runtime.create("create", {})["session_id"]
+    path = Path(runtime.describe(sid)["path"])
+    runtime.submit("slow", sid, "m1", "r1", "slow", {})
+    runtime.submit("later", sid, "m2", "r2", "later", {})
+    runtime.start({})
+    try:
+        _wait(
+            lambda: (
+                runtime.observe(sid, view="receipt", prompt="slow")["receipt"]["state"]
+                == "picked_up"
+            )
+        )
+        assert "warning" not in runtime.close_session("close", sid)
+        assert not path.exists()
+        assert sid not in runtime._processes
+        with runtime.store.connect() as db:
+            assert [row[0] for row in db.execute("SELECT state FROM turns")] == [
+                "cancelled",
+                "cancelled",
+            ]
+    finally:
+        runtime.shutdown()
 
 
 def test_resumed_turn_only_publishes_its_own_events(tmp_path, monkeypatch):

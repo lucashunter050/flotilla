@@ -19,6 +19,8 @@ class Config:
     engine_model: str = ""
     engine_effort: str = ""
     engine_permission_policy: str = "read-only"
+    archive_env_source: Path | None = None
+    archive_cache_dirs: list[str] = field(default_factory=list)
     server_url: str = ""
     server_host: str = "127.0.0.1"
     server_port: int = 8765
@@ -55,7 +57,14 @@ class Config:
     def load(cls, root: Path):
         path = root / "config.toml"
         data = tomllib.loads(path.read_text()) if path.exists() else {}
-        for key in ("repo", "workspace_root", "conductor_db", "state_dir", "remote_token_file"):
+        for key in (
+            "repo",
+            "workspace_root",
+            "conductor_db",
+            "state_dir",
+            "remote_token_file",
+            "archive_env_source",
+        ):
             if key in data:
                 path_value = Path(data[key]).expanduser()
                 if key == "remote_token_file" and not path_value.is_absolute():
@@ -76,6 +85,13 @@ class Config:
             raise ValueError(
                 "engine_permission_policy must be read-only, workspace-write or external-sandbox"
             )
+        if not isinstance(cfg.archive_cache_dirs, list) or any(
+            not isinstance(name, str)
+            or not re.fullmatch(r"[a-zA-Z0-9_.-]+", name)
+            or name in {".", "..", ".git"}
+            for name in cfg.archive_cache_dirs
+        ):
+            raise ValueError("archive_cache_dirs must be a list of directory basenames")
         if not 1 <= cfg.server_port <= 65535:
             raise ValueError("server_port must be between 1 and 65535")
         if not cfg.client_id:

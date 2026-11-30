@@ -11,6 +11,7 @@ from pathlib import Path
 from ..remote_files import AssetSource
 from ..runtime import RUNTIME_VERSION, Unsupported
 from ..runtime_log import CursorExpired, EventLog
+from .archive import reclaim_worktree
 from .engines import CLAUDE_EFFORTS
 from .execution import TERMINAL_JOB_STATES, Execution
 from .observations import observe as observe_view
@@ -229,6 +230,7 @@ class HeadlessRuntime(Execution):
         for worker in list(self._workers.values()):
             worker.join(timeout=5)
 
+    @serialized
     def files(self, operation, arguments):
         return AssetSource(self.state_dir, self).call(operation, arguments)
 
@@ -510,28 +512,44 @@ class HeadlessRuntime(Execution):
     def observe(self, session_id, after=0, prompt=None, segment_id=None, view="all", limit=200):
         return observe_view(self, session_id, after, prompt, segment_id, view, limit)
 
-    @serialized
     def close_session(self, command_id, session_id):
-        self._session(session_id)
         arguments = {"session_id": session_id}
-        prior = self.store.command(command_id, "close_session", arguments)
-        if prior is not None:
-            return prior
-        value = {"session_id": session_id, "state": "archived"}
         with self._lock:
+            session = self._session(session_id)
+            prior = self.store.command(command_id, "close_session", arguments)
+            if prior is not None:
+                return prior
             with self.store.connect() as db:
                 db.execute(
                     "UPDATE sessions SET state='archived',activity='attention' WHERE id=?",
                     (session_id,),
                 )
                 db.execute(
-                    "UPDATE turns SET state='cancelled' WHERE session_id=? AND state IN ('queued','launching')",
+                    "UPDATE turns SET state='cancelled' WHERE session_id=? "
+                    "AND state IN ('queued','launching','running')",
                     (session_id,),
                 )
-                self.store.record(db, command_id, "close_session", arguments, value)
             process = self._processes.get(session_id)
             if process:
                 terminate(process)
+            worker = self._workers.get(session_id)
+        # The worker needs the runtime lock to finish and release its cwd.
+        if worker:
+            worker.join(timeout=5)
+        with self._lock:
+            prior = self.store.command(command_id, "close_session", arguments)
+            if prior is not None:
+                return prior
+            warning = (
+                "Worktree retained because the agent is still stopping."
+                if worker and worker.is_alive()
+                else reclaim_worktree(self.config, session)
+            )
+            value = {"session_id": session_id, "state": "archived"}
+            if warning:
+                value["warning"] = warning
+            with self.store.connect() as db:
+                self.store.record(db, command_id, "close_session", arguments, value)
         return value
 
     @serialized
