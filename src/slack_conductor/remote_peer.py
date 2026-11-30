@@ -244,8 +244,10 @@ class RemotePeer:
         command = (
             "runtime:close:" + wid if command_id is None else "runtime:close-event:" + command_id
         )
-        self.rpc("runtime.close_session", {"command_id": command, "session_id": sid}, key=command)
-        return ""
+        result = self.rpc(
+            "runtime.close_session", {"command_id": command, "session_id": sid}, key=command
+        )
+        return result.get("warning", "")
 
     def make_uploads(self, store, slack, clock):
         from .remote_assets import RemoteUploads

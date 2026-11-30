@@ -373,6 +373,17 @@ def test_replayed_close_does_not_archive_rebound_thread(tmp_path):
     )
 
 
+def test_close_shows_worktree_retention_warning(tmp_path):
+    bridge, _ = setup(tmp_path)
+    bridge.store.bind("C1", "1", {"id": "w", "active_session_id": "s"}, {})
+    warning = "Worktree retained because it contains local changes or files."
+    bridge.conductor.archive = lambda *args, **kwargs: warning
+    assert bridge.receive(event("U1", "2", "<@B> [close]", thread="1"))
+    bridge.process(bridge.store.next_event())
+    assert bridge.store.thread("C1", "1")["state"] == "archived"
+    assert warning in bridge.slack.edits[-1][1]
+
+
 def test_legacy_mac_is_default_and_existing_queue_stays_after_switch(tmp_path):
     bridge, endpoints = setup(tmp_path)
     old = event("U1", "1", "<@B> earlier")
