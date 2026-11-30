@@ -1,8 +1,11 @@
 """Queued turn dispatch, native process observation, and durable pickup."""
 
+import errno
 import json
+import logging
 import os
 import re
+import sqlite3
 import subprocess
 import threading
 import time
@@ -15,6 +18,15 @@ from .process_host import launch, terminate
 
 TERMINAL_JOB_STATES = {"completed", "failed", "stopped", "cancelled", "canceled", "interrupted"}
 CALLBACK_START_GRACE = 5
+log = logging.getLogger(__name__)
+
+
+def _journal_storage_error(exc):
+    if isinstance(exc, OSError):
+        return exc.errno == errno.ENOSPC
+    return isinstance(exc, sqlite3.OperationalError) and getattr(
+        exc, "sqlite_errorcode", 0
+    ) & 0xFF in {sqlite3.SQLITE_FULL, sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_IOERR}
 
 
 class Execution:
@@ -62,6 +74,26 @@ class Execution:
                 worker.start()
 
     def _run_turn(self, turn):
+        try:
+            self._execute_turn(turn)
+        except (OSError, sqlite3.OperationalError) as exc:
+            if not _journal_storage_error(exc):
+                raise
+            log.warning("Headless journal unavailable for turn %s: %s", turn["id"], exc)
+            delay = 0.5
+            while not self._stop.is_set():
+                try:
+                    self._settle_storage_loss(turn)
+                except (OSError, sqlite3.OperationalError) as recovery_error:
+                    if not _journal_storage_error(recovery_error):
+                        raise
+                    self._stop.wait(delay)
+                    delay = min(10, delay * 2)
+                else:
+                    self._wake.set()
+                    return
+
+    def _execute_turn(self, turn):
         sid = turn["session_id"]
         session = self._session(sid)
         first = not self._has_picked_up(sid)
@@ -300,6 +332,8 @@ class Execution:
                 reason="question" if needs_attention else None,
             )
         except (OSError, RuntimeError, ValueError) as exc:
+            if _journal_storage_error(exc):
+                raise
             # A launch may have reached the engine before the worker failed.
             with self._lock:
                 self._active_turns.pop(sid, None)
@@ -338,10 +372,10 @@ class Execution:
                 if process is not None and process.stdout is not None:
                     process.stdout.close()
                 with self._lock:
-                    self._reconcile_steers(sid)
                     self._processes.pop(sid, None)
                     self._active_turns.pop(sid, None)
                     self._draining.discard(sid)
+                    self._reconcile_steers(sid)
                 self._wake.set()
 
     def _drain_claude_input(self, sid, channel):

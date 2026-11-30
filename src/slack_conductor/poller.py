@@ -253,6 +253,17 @@ class Poller:
             replay_pending = hasattr(self.db, "replay_pending") and self.db.replay_pending(
                 status["session_id"]
             )
+            if (
+                not replay_pending
+                and session.get("runtime", {}).get("storage_interrupted_turn") == status["turn_id"]
+            ):
+                self.finish(
+                    status,
+                    turn.content,
+                    "attention",
+                    "storage interrupted the turn; inspect the session before resending",
+                )
+                return
             ready = turn.ready(
                 now, (idle or bool(later_turn)) and not replay_pending, self.settle_seconds
             )

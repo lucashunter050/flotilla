@@ -2,7 +2,9 @@
 
 import json
 import os
+import sqlite3
 import subprocess
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -326,6 +328,63 @@ def test_ambiguous_restart_blocks_replay_and_steering(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="binding"):
         restarted.bind({"unknown": "unknown"})
     restarted.shutdown()
+
+
+@pytest.mark.parametrize("code", [sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_FULL])
+def test_recovers_storage_loss_without_relaunching_or_publishing_result(
+    tmp_path, monkeypatch, code
+):
+    config, calls = _fixture(tmp_path)
+    monkeypatch.setenv("HEADLESS_CALLS", str(calls))
+    runtime = HeadlessRuntime(config)
+    sid = runtime.create("create", {})["session_id"]
+    runtime.submit("send", sid, "m", "r", "first", {"send_mode": "queue"})
+    runtime.submit("queued", sid, "m2", "r2", "second", {"send_mode": "queue"})
+    append = runtime.events.append
+    settle = runtime._settle_storage_loss
+    storage_available = threading.Event()
+    waiting_for_disk = threading.Event()
+
+    def storage_error():
+        exc = sqlite3.OperationalError("journal storage failure")
+        exc.sqlite_errorcode = code
+        return exc
+
+    def append_event(session_id, row, **kwargs):
+        if row["event"]["kind"] == "result":
+            raise storage_error()
+        return append(session_id, row, **kwargs)
+
+    def settle_when_writable(turn):
+        if not storage_available.is_set():
+            waiting_for_disk.set()
+            raise storage_error()
+        settle(turn)
+
+    monkeypatch.setattr(runtime.events, "append", append_event)
+    monkeypatch.setattr(runtime, "_settle_storage_loss", settle_when_writable)
+    try:
+        runtime.start({sid: sid})
+        assert waiting_for_disk.wait(5)
+        assert not runtime._processes
+        assert runtime.store.session(sid)["activity"] == "working"
+        assert (
+            runtime.observe(sid, view="receipt", prompt="first")["receipt"]["state"] == "picked_up"
+        )
+        storage_available.set()
+        _wait(lambda: runtime.store.session(sid)["activity"] == "attention")
+        view = runtime.observe(sid)
+        first = runtime.observe(sid, view="receipt", prompt="first")["receipt"]
+        assert view["snapshot"]["runtime"]["storage_interrupted_turn"] == first["segment_id"]
+        assert view["snapshot"]["status"] == "needs_user_input"
+        assert not view["snapshot"]["runtime"]["jobs"]
+        assert not view["rest"]["confirmed"]
+        assert not view["rest"]["result_candidate"]
+        assert not any(row["event"]["kind"] == "result" for row in view["events"])
+        assert runtime.observe(sid, view="receipt", prompt="second")["receipt"]["state"] == "queued"
+        assert len(calls.read_text().splitlines()) == 1
+    finally:
+        runtime.shutdown()
 
 
 def test_missing_completion_requires_attention(tmp_path, monkeypatch):

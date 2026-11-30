@@ -56,18 +56,7 @@ class HeadlessRuntime(Execution):
             self._recover_background_jobs()
             # A prior process might have accepted a prompt. Never replay it blindly.
             with self.store.connect() as db:
-                interrupted_steers = db.execute(
-                    "SELECT commands.id, commands.result FROM commands JOIN turns "
-                    "ON turns.command_id=commands.id WHERE turns.state='steering'"
-                ).fetchall()
-                for command in interrupted_steers:
-                    value = json.loads(command["result"])
-                    value.update(state="uncertain", warning=STEERING_UNCERTAIN)
-                    db.execute(
-                        "UPDATE commands SET result=? WHERE id=?",
-                        (json.dumps(value), command["id"]),
-                    )
-                db.execute("UPDATE turns SET state='uncertain' WHERE state='steering'")
+                self._mark_steers_uncertain(db)
                 db.execute(
                     "UPDATE sessions SET activity='attention',attention_reason='ambiguous' WHERE id IN "
                     "(SELECT session_id FROM turns WHERE state IN ('launching','running'))"
@@ -78,6 +67,47 @@ class HeadlessRuntime(Execution):
             self._stop.clear()
             self._thread = threading.Thread(target=self._dispatch_loop, daemon=True)
             self._thread.start()
+
+    def _settle_storage_loss(self, turn):
+        sid = turn["session_id"]
+        with self._lock:
+            with self.store.connect() as db:
+                changed = db.execute(
+                    "UPDATE turns SET state='attention' WHERE id=? AND state IN ('launching','running')",
+                    (turn["id"],),
+                ).rowcount
+                if changed:
+                    db.execute(
+                        "UPDATE sessions SET activity='attention',attention_reason='storage' "
+                        "WHERE id=? AND state='active'",
+                        (sid,),
+                    )
+                db.execute(
+                    "UPDATE jobs SET state='finished' WHERE session_id=? AND state='active'", (sid,)
+                )
+                self._mark_steers_uncertain(db, sid)
+            self._pending_steers.pop(sid, None)
+
+    @staticmethod
+    def _mark_steers_uncertain(db, sid=None):
+        interrupted_steers = db.execute(
+            "SELECT commands.id, commands.result FROM commands JOIN turns "
+            "ON turns.command_id=commands.id WHERE turns.state='steering' "
+            "AND (? IS NULL OR turns.session_id=?)",
+            (sid, sid),
+        ).fetchall()
+        for command in interrupted_steers:
+            value = json.loads(command["result"])
+            value.update(state="uncertain", warning=STEERING_UNCERTAIN)
+            db.execute(
+                "UPDATE commands SET result=? WHERE id=?",
+                (json.dumps(value), command["id"]),
+            )
+        db.execute(
+            "UPDATE turns SET state='uncertain' WHERE state='steering' "
+            "AND (? IS NULL OR session_id=?)",
+            (sid, sid),
+        )
 
     def _recover_background_jobs(self):
         # Older workers killed Claude after its first result and then treated

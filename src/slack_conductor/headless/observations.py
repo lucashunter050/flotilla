@@ -45,6 +45,13 @@ def observe(runtime, session_id, after=0, prompt=None, segment_id=None, view="al
                 (session_id,),
             )
         ]
+        storage_loss = None
+        if row["activity"] == "attention" and row["attention_reason"] == "storage":
+            storage_loss = db.execute(
+                "SELECT id FROM turns WHERE session_id=? AND state='attention' "
+                "AND segment_id IS NULL ORDER BY rowid DESC LIMIT 1",
+                (session_id,),
+            ).fetchone()
     attention = row["activity"] == "attention"
     fresh = runtime.ready()
     freshness = "fresh" if fresh else "stale"
@@ -70,6 +77,8 @@ def observe(runtime, session_id, after=0, prompt=None, segment_id=None, view="al
         "configuration": runtime.describe(session_id)["configuration"],
         "rest": rest,
     }
+    if storage_loss:
+        snapshot["runtime"]["storage_interrupted_turn"] = storage_loss["id"]
     if view in {"all", "snapshot"}:
         runtime.events.snapshot(session_id, snapshot)
     return {
