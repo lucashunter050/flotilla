@@ -71,6 +71,28 @@ class _Composer:
         return candidate if _exact_target(url, project_id, wid, sid) else None
 
     def view(self, project_id, wid, sid):
+        editor, button, draft, attachments = self._inspect(project_id, wid, sid)
+        if attachments:
+            raise AccessibilityRejected("The Conductor composer has staged attachments")
+        return editor, button, draft
+
+    def provision_view(self, project_id, wid, sid, marker_name):
+        editor, button, draft, attachments = self._inspect(project_id, wid, sid)
+        if attachments and (
+            len(attachments) != 1 or f"Remove {marker_name}" not in attachments[0][1]
+        ):
+            raise AccessibilityRejected("The Conductor composer contains other attachments")
+        marker = attachments[0][0] if attachments else None
+        expected = f"\n{marker_name} " if marker is not None else ""
+        if draft != expected:
+            raise AccessibilityRejected("The Conductor composer has an unsent draft")
+        if marker is not None and not self.enabled(marker):
+            raise AccessibilityRejected("The Conductor plan attachment cannot be removed")
+        if marker is None and self.enabled(button):
+            raise AccessibilityRejected("The empty Conductor composer has an enabled Send button")
+        return editor, marker
+
+    def _inspect(self, project_id, wid, sid):
         area = self._area(project_id, wid, sid)
         if area is None:
             raise AccessibilityRejected("Conductor focus or selected chat changed")
@@ -82,7 +104,7 @@ class _Composer:
         if len(groups) != 1:
             raise AccessibilityRejected("Conductor chat has no unique composer")
         composer = groups[0]
-        editors, buttons = [], []
+        editors, buttons, attachments = [], [], []
         for element in self.walk(composer):
             role = self.attr(element, "AXRole")
             if role == "AXTextArea":
@@ -92,7 +114,7 @@ class _Composer:
                     str(self.attr(element, key) or "") for key in ("AXTitle", "AXDescription")
                 ]
                 if any(label.startswith("Remove ") for label in labels):
-                    raise AccessibilityRejected("The Conductor composer has staged attachments")
+                    attachments.append((element, labels))
                 if any(label.startswith("Send message") for label in labels):
                     buttons.append(element)
         if len(editors) != 1 or len(buttons) != 1:
@@ -105,7 +127,7 @@ class _Composer:
             draft = ""
         if self._area(project_id, wid, sid) != area:
             raise AccessibilityRejected("Conductor focus or selected chat changed")
-        return editor, button, draft
+        return editor, button, draft, attachments
 
     def _placeholder(self, editor, button, draft):
         label = self.attr(editor, "AXTitle")
