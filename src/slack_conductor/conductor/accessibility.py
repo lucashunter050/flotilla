@@ -28,6 +28,11 @@ class AccessibilityPasteRejected(AccessibilityRejected):
         )
 
 
+class AccessibilityWaiting(AccessibilityRejected):
+    def __init__(self):
+        super().__init__("Waiting for Conductor to finish background work or resume the turn")
+
+
 class AccessibilitySteerExpired(AccessibilityRejected):
     def __init__(self):
         super().__init__(
@@ -379,6 +384,8 @@ class AccessibilityDelivery:
             raise AccessibilityRejected(
                 "Chat is not a local workspace in the configured repository"
             )
+        if session["status"] == "waiting":
+            raise AccessibilityWaiting()
         if turn_id is not None:
             if session["status"] != "working" or self.db.latest_turn(sid) != turn_id:
                 raise AccessibilityRejected("The Conductor turn changed before steering")
