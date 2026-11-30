@@ -289,13 +289,13 @@ class Bridge:
                     raise ValueError(
                         "This close request belongs to the thread's previous workspace."
                     )
-                self.conductor.archive(
+                warning = self.conductor.archive(
                     thread["workspace_id"],
                     thread["session_id"],
                     command_id=close["command_id"] if close else None,
                 )
                 self.store.thread_state(thread, "archived")
-                self.poller.finish(self.store.status(status_id), "", "archived")
+                self.poller.finish(self.store.status(status_id), warning or "", "archived")
             else:
                 if not text:
                     raise ValueError("Include a prompt after the mention or bracket tokens")
