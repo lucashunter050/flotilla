@@ -1,4 +1,6 @@
+import sys
 from contextlib import nullcontext
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -9,6 +11,33 @@ from slack_conductor.conductor.journal import Unconfirmed
 from slack_conductor.conductor.ui_observation import DesktopActivity
 from slack_conductor.config import Config
 from slack_conductor.runtime import Unsupported
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_selected_chat_restores_previous_tab_only_when_draft_is_released(monkeypatch, staged):
+    from slack_conductor.conductor import desktop
+
+    previous, target = ("old-workspace", "old-chat"), ("workspace", "chat")
+    visible = previous
+    app = Mock(pid=12)
+    app.unattended.return_value = False
+    app.focused_pid.return_value = 34
+    app.wait.side_effect = lambda predicate, *args, **kwargs: predicate()
+    monkeypatch.setitem(
+        sys.modules, "slack_conductor.conductor.inspector", SimpleNamespace(Inspector=lambda: app)
+    )
+    monkeypatch.setattr(desktop, "_visible_chat", lambda *args, **kwargs: visible)
+
+    def open_chat(command, **kwargs):
+        nonlocal visible
+        visible = target if command[-1] == desktop.reveal_url(*target) else previous
+
+    monkeypatch.setattr(desktop.subprocess, "run", open_chat)
+    with pytest.raises(Unconfirmed), desktop.selected_chat(*target, staging=lambda: staged):
+        assert visible == target
+        raise Unconfirmed("Interrupted")
+    assert visible == (target if staged else previous)
+    app.activate.assert_called_once_with(34, only_if=12)
 
 
 def test_background_composer_requires_exact_chat_and_unlocked_desktop():

@@ -52,7 +52,7 @@ def _visible_chat(inspector, *, composer=False):
 
 
 @contextmanager
-def selected_chat(wid, sid):
+def selected_chat(wid, sid, *, staging=None):
     from .inspector import Inspector
 
     app = Inspector()
@@ -74,7 +74,9 @@ def selected_chat(wid, sid):
         yield
     finally:
         if switched and _visible_chat(app) == target:
-            if previous_chat and previous_chat != target:
+            # A retry checks the already selected editor without navigating.
+            # Keep it reachable if this operation still owns a staging intent.
+            if previous_chat and previous_chat != target and not (staging and staging()):
                 subprocess.run(
                     ["/usr/bin/open", "-g", reveal_url(*previous_chat)], timeout=5, check=False
                 )
@@ -172,7 +174,16 @@ class Desktop:
         fresh = not self.db.has_user_messages(sid)
         warning = "" if current["model"] == desired else f"Session is using {current['model']}"
         try:
-            with self.composer_lock, nullcontext() if phase else selected_chat(wid, sid):
+            selection = (
+                nullcontext()
+                if phase
+                else selected_chat(
+                    wid,
+                    sid,
+                    staging=lambda: self.delivery.attempt_phase(sid, message_id) == "staging",
+                )
+            )
+            with self.composer_lock, selection:
                 self.provision.prepare_first_delivery(wid, sid)
                 if fresh and not phase:
                     warning = select_model(self.config, wid, sid, options)

@@ -663,3 +663,60 @@ def test_background_wait_begins_before_press_and_releases_press_fence(config):
         "native"
     )
     assert ax.edits == ax.presses == 1
+
+
+@pytest.mark.parametrize("user_switches", [False, True])
+def test_multiline_paste_waits_for_one_activation_and_respects_new_foreground(
+    monkeypatch, user_switches
+):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    from slack_conductor.conductor import accessibility
+
+    composer = _Composer.__new__(_Composer)
+    composer.app = Mock(pid=2)
+    composer.app.focused_pid.side_effect = [1, 1, 3, 3] if user_switches else [1, 1, 2, 2, 2, 2]
+    composer.app.find.side_effect = ["edit", "paste"]
+    attrs = {
+        (composer.app.app, "AXFocusedUIElement"): "editor",
+        (composer.app.app, "AXMenuBar"): "menubar",
+        ("editor", "AXFocused"): True,
+        ("send", "AXEnabled"): True,
+    }
+    composer.attr = lambda element, key: attrs.get((element, key))
+    clipboard = Mock(return_value=nullcontext(lambda: None))
+    monkeypatch.setattr(accessibility, "_clipboard_text", clipboard)
+
+    def wait(predicate, description, timeout=5):
+        return predicate() or predicate()
+
+    composer.app.wait.side_effect = wait
+    prompt = "first\n\nlast"
+    draft = ""
+
+    def press(button):
+        nonlocal draft
+        assert button == "paste"
+        draft = "first\nlast"
+
+    composer.app.press.side_effect = press
+
+    def confirm():
+        return "editor", "send" if draft else None, draft
+
+    if user_switches:
+        with pytest.raises(AccessibilityRejected, match="foreground app changed"):
+            composer._paste("editor", prompt, confirm)
+        composer.app.activate.assert_called_once_with(2, only_if=1)
+        composer.app.press.assert_not_called()
+        clipboard.assert_not_called()
+    else:
+        assert composer._paste("editor", prompt, confirm) == "first\nlast"
+        assert [call.args for call in composer.app.activate.call_args_list] == [(2,), (1,)]
+        assert [call.kwargs for call in composer.app.activate.call_args_list] == [
+            {"only_if": 1},
+            {"only_if": 2},
+        ]
+        composer.app.press.assert_called_once_with("paste")
+        clipboard.assert_called_once_with(prompt)
