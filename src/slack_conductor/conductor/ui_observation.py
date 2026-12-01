@@ -23,8 +23,29 @@ def sidebar_statuses():
     window = inspector.window()
     if window is None:
         return {}
-    pending = [window]
     statuses = {}
+    for wid, element in workspace_links(window):
+        icons = list(attr(element, "AXChildren") or [])
+        labels = set()
+        while icons:
+            icon = icons.pop()
+            if attr(icon, "AXRole") == "AXImage":
+                labels.update(
+                    label.strip()
+                    for label in str(
+                        attr(icon, "AXDescription") or attr(icon, "AXTitle") or ""
+                    ).split(";")
+                )
+            else:
+                icons.extend(attr(icon, "AXChildren") or [])
+        statuses[wid] = labels
+    return statuses
+
+
+def workspace_links(window):
+    from .inspector import attr
+
+    pending = [window]
     count = 0
     while pending and count < 1800:
         element = pending.pop()
@@ -40,20 +61,7 @@ def sidebar_statuses():
                 and parts[1] == "project"
                 and parts[3] == "workspace"
             ):
-                icons = list(attr(element, "AXChildren") or [])
-                labels = set()
-                while icons:
-                    icon = icons.pop()
-                    if attr(icon, "AXRole") == "AXImage":
-                        labels.update(
-                            label.strip()
-                            for label in str(
-                                attr(icon, "AXDescription") or attr(icon, "AXTitle") or ""
-                            ).split(";")
-                        )
-                    else:
-                        icons.extend(attr(icon, "AXChildren") or [])
-                statuses[parts[4]] = labels
+                yield parts[4], element
             continue
         # Transcript text and the composer do not carry sidebar workspace status.
         if role in ("AXStaticText", "AXTextArea", "AXTabGroup", "AXButton", "AXPopUpButton"):
@@ -64,7 +72,6 @@ def sidebar_statuses():
         if any(attr(child, "AXRole") == "AXTabGroup" for child in children):
             continue
         pending.extend(reversed(children))
-    return statuses
 
 
 class DesktopActivity:

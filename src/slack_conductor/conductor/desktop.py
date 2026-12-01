@@ -213,7 +213,26 @@ class Desktop:
         return {"url": url}
 
     def archive(self, wid, sid, *, command_id=None):
-        raise Unsupported("Archive this workspace in Conductor")
+        with self.composer_lock:
+            workspace = self.db.workspace(wid)
+            if workspace["state"] == "archived":
+                return
+            self.validate(wid, sid)
+            if workspace["state"] == "ready":
+                from .desktop_archive import press_archive
+
+                press_archive(workspace)
+            elif workspace["state"] != "archiving":
+                raise Unsupported(f"Cannot archive a workspace in state {workspace['state']}")
+            from .inspector import Inspector
+
+            Inspector.wait(
+                lambda: self.db.workspace(wid)["state"] == "archived",
+                Unsupported(
+                    "Close is unconfirmed. Check the archive in Conductor, then retry [close]."
+                ),
+                timeout=10,
+            )
 
 
 class DesktopRuntime(ConductorRuntime):
@@ -222,7 +241,6 @@ class DesktopRuntime(ConductorRuntime):
 
     def probe(self):
         probe = super().probe()
-        probe["capabilities"].update(steer=True, queue=True, close_session=False)
         probe["configuration"] = {
             "models": list(self.config.models.values()),
             "effort": False,
