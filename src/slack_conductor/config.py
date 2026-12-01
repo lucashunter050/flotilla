@@ -19,6 +19,8 @@ class Config:
     engine_model: str = ""
     engine_effort: str = ""
     engine_permission_policy: str = "read-only"
+    headless_reserve_bytes: int = 1024**3
+    headless_reserve_inodes: int = 4096
     archive_env_source: Path | None = None
     archive_cache_dirs: list[str] = field(default_factory=list)
     server_url: str = ""
@@ -79,6 +81,10 @@ class Config:
             raise ValueError("runtime_adapter must be conductor or headless")
         if cfg.conductor_control not in {"native", "accessibility"}:
             raise ValueError("conductor_control must be native or accessibility")
+        for name in ("headless_reserve_bytes", "headless_reserve_inodes"):
+            value = getattr(cfg, name)
+            if type(value) is not int or value < 0:
+                raise ValueError(f"{name} must be a nonnegative integer")
         if cfg.engine not in {"claude", "codex"}:
             raise ValueError("engine must be claude or codex")
         if cfg.engine_permission_policy not in {"read-only", "workspace-write", "external-sandbox"}:

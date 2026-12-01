@@ -5,10 +5,12 @@ import json
 import os
 import socket
 import socketserver
+import sqlite3
 import stat
 import threading
 from pathlib import Path
 
+from .headless.disk import DISK_WAIT_DETAIL, DISK_WAIT_REASON, DiskPressure, is_disk_full
 from .runtime import dispatch
 
 MAX_REQUEST = 2 * 1024 * 1024
@@ -48,7 +50,15 @@ class RuntimeServer:
                     with serial:
                         value = dispatch(runtime, request["operation"], request["arguments"])
                     response = {"value": value}
-                except (ValueError, TypeError, KeyError, RuntimeError, OSError) as exc:
+                except DiskPressure:
+                    response = {"retry_reason": DISK_WAIT_REASON}
+                except (OSError, sqlite3.OperationalError) as exc:
+                    response = (
+                        {"retry_reason": DISK_WAIT_REASON}
+                        if is_disk_full(exc)
+                        else {"error": str(exc)}
+                    )
+                except (ValueError, TypeError, KeyError, RuntimeError) as exc:
                     response = {"error": str(exc)}
                 self.wfile.write(json.dumps(response).encode() + b"\n")
 
@@ -89,6 +99,8 @@ class RuntimeProxy:
             if len(raw) > MAX_RESPONSE or not raw.endswith(b"\n"):
                 raise RuntimeError("Invalid runtime response")
             response = json.loads(raw)
+            if response.get("retry_reason") == DISK_WAIT_REASON:
+                raise DiskPressure(DISK_WAIT_DETAIL)
             if "error" in response:
                 raise RuntimeError(response["error"])
             return response["value"]

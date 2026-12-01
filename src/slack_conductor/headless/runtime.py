@@ -11,7 +11,8 @@ from ..remote_files import AssetSource
 from ..runtime import RUNTIME_VERSION, Unsupported
 from ..runtime_log import CursorExpired, EventLog
 from .archive import reclaim_worktree
-from .checkout import prepared_worktree
+from .checkout import git_common_dir, prepared_worktree
+from .disk import DiskReserve
 from .engines import CLAUDE_EFFORTS
 from .execution import TERMINAL_JOB_STATES, Execution
 from .observations import observe as observe_view
@@ -34,6 +35,7 @@ def serialized(method):
 class HeadlessRuntime(Execution):
     def __init__(self, config):
         self.config = config
+        self.disk = DiskReserve(config)
         self.state_dir = Path(config.state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.store = Store(self.state_dir / "headless.sqlite")
@@ -334,6 +336,7 @@ class HeadlessRuntime(Execution):
         workspace_id = sid
         native_id = str(uuid.uuid4()) if engine == "claude" else None
         path = Path(self.config.workspace_root) / "headless-sessions" / sid
+        self.disk.require(git_common_dir(repo), path)
         value = {"session_id": sid, "workspace_id": workspace_id, "spec": effective}
         with prepared_worktree(self.state_dir, repo, path, spec), self.store.connect() as db:
             db.execute(

@@ -11,6 +11,7 @@ from websockets.exceptions import WebSocketException
 from websockets.sync.client import connect
 
 from .conductor.journal import Unconfirmed
+from .headless.disk import DISK_WAIT_REASON, DiskPressure, is_disk_full
 from .remote import MAX_MESSAGE, VERSION
 from .remote_journal import Receipts
 from .runtime import MUTATIONS, RUNTIME_VERSION, Unsupported, dispatch
@@ -21,9 +22,13 @@ log = logging.getLogger(__name__)
 def write_status(state_dir, **values):
     path = state_dir / "remote-status.json"
     temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps({"at": time.time(), **values}))
-    temporary.chmod(0o600)
-    os.replace(temporary, path)
+    try:
+        temporary.write_text(json.dumps({"at": time.time(), **values}))
+        temporary.chmod(0o600)
+        os.replace(temporary, path)
+    except OSError as exc:
+        if not is_disk_full(exc):
+            raise
 
 
 class Dispatcher:
@@ -40,10 +45,27 @@ class Dispatcher:
         durable = method.removeprefix("runtime.") in MUTATIONS
         if durable and not isinstance(key, str):
             return {"error": "Mutations require a durable command identity"}
-        if key and durable:
-            saved = self.receipts.begin(key, method, args)
-            if saved is not None:
-                return saved
+        try:
+            if durable:
+                saved = self.receipts.begin(key, method, args)
+                if saved is not None:
+                    return saved
+            response = self._response(method, args)
+            if durable:
+                self.receipts.finish(key, response)
+            return response
+        except DiskPressure:
+            return {"retry": True, "retry_reason": DISK_WAIT_REASON}
+        except Unconfirmed:
+            return {"retry": True}
+        except (OSError, sqlite3.OperationalError) as exc:
+            if is_disk_full(exc):
+                return {"retry": True, "retry_reason": DISK_WAIT_REASON}
+            if isinstance(exc, OSError) and method.startswith("files."):
+                return {"error": "File snapshot is unavailable on the Mac"}
+            return {"retry": True}
+
+    def _response(self, method, args):
         try:
             if method.startswith("files."):
                 value = self.runtime.files(method, args)
@@ -58,22 +80,14 @@ class Dispatcher:
             else:
                 raise ValueError("Unknown remote operation")
             response = {"value": value}
-        except (Unconfirmed, sqlite3.OperationalError):
-            response = {"retry": True}
-        except OSError:
-            response = (
-                {"error": "File snapshot is unavailable on the Mac"}
-                if method.startswith("files.")
-                else {"retry": True}
-            )
+        except Unconfirmed:
+            raise
         except Unsupported as exc:
             response = {"error": str(exc)}
             if method == "runtime.submit":
                 response["error_type"] = "submission_rejected"
         except (RuntimeError, ValueError, KeyError, TypeError) as exc:
             response = {"error": str(exc)}
-        if durable and key:
-            self.receipts.finish(key, response)
         return response
 
 
@@ -116,8 +130,12 @@ def run_client(config, token, stop, *, conductor=None, runtime=None):
                         or hello.get("runtime_version") != RUNTIME_VERSION
                     ):
                         raise ValueError("Server protocol is incompatible")
-                    dispatcher.receipts.bind(hello["bindings"])
                     runtime.bind(hello["bindings"])
+                    try:
+                        dispatcher.receipts.bind(hello["bindings"])
+                    except (OSError, sqlite3.OperationalError) as exc:
+                        if config.runtime_adapter != "headless" or not is_disk_full(exc):
+                            raise
 
                     def pulse(peer=peer, heartbeat_stop=heartbeat_stop):
                         while not heartbeat_stop.is_set():
