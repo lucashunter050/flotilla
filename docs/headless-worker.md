@@ -96,3 +96,18 @@ Codex passed the selected `external-sandbox` policy: file editing, Python shell
 execution, worker restart, exact-native-ID resume with conversation memory,
 duplicate-intake handling, confirmed completion and exact-byte file transfer. These checks did not send Slack messages or
 replace the production Mac client.
+
+## Disk reserve
+
+Headless workers reserve 1 GiB and 4,096 free inodes by default. Set
+`headless_reserve_bytes` and `headless_reserve_inodes` in the worker config to
+adjust these limits. Zero disables the corresponding check. Flotilla checks
+the filesystems used by worker state and worktree creation, and checks the
+worktree, engine home and temporary directory before launching a turn.
+
+Slack shows “waiting for disk space on the worker” while a new workspace
+or queued turn waits. Flotilla retries automatically with delays from 5 to
+60 seconds. You can still inspect and archive sessions while there is room
+for the worker journals. The reserve checks apply at creation and launch.
+Running turns can continue to write, so reclaim space or increase the worker
+volume when it consistently reaches the reserve.

@@ -9,6 +9,7 @@ import uuid
 from websockets.exceptions import ConnectionClosed
 
 from .conductor.journal import Unconfirmed
+from .headless.disk import DISK_WAIT_DETAIL, DISK_WAIT_REASON, DiskPressure
 from .remote_journal import Receipts
 from .runtime import MUTATIONS, RUNTIME_VERSION
 from .runtime_observations import RuntimeObservations
@@ -30,6 +31,8 @@ def submission_id(sid, prompt):
 
 def unpack(response):
     if response.get("retry"):
+        if response.get("retry_reason") == DISK_WAIT_REASON:
+            raise DiskPressure(DISK_WAIT_DETAIL)
         raise Unconfirmed("Mac client is reconnecting; your message is saved")
     if "error" in response:
         if response.get("error_type") == "submission_rejected":

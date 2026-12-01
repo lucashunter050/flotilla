@@ -2,6 +2,7 @@ import json
 import logging
 import time
 
+from .headless.disk import DISK_WAIT_DETAIL, DISK_WAIT_REASON
 from .lifecycle import Turn
 from .presentation import live, pages, render
 from .runtime_events import classify
@@ -163,6 +164,11 @@ class Poller:
                             )
                             self.finish(status, text, "attention")
                             continue
+                        if receipt.get("wait_reason") == DISK_WAIT_REASON:
+                            if status["latest"] != DISK_WAIT_REASON:
+                                self.store.update(status["id"], latest=DISK_WAIT_REASON)
+                        elif status["latest"] == DISK_WAIT_REASON:
+                            self.store.update(status["id"], latest="queued")
                         if state == "pending" and status["latest"] != "steering":
                             self.store.update(status["id"], latest="steering")
                         pickup = (
@@ -336,6 +342,8 @@ class Poller:
             text = render("attention", detail="message queued; queue paused in Conductor")
         elif status["note"].startswith("error:"):
             text = render("unconfirmed", status["note"], "send unconfirmed")
+        elif status["latest"] == DISK_WAIT_REASON:
+            text = render("queued", detail=DISK_WAIT_DETAIL)
         elif status["latest"] == "steering":
             text = render("working", detail="steering submitted; waiting for engine pickup")
         else:
