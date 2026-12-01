@@ -1,15 +1,20 @@
 """Headless worker over the real loopback transport and server poller."""
 
 import base64
+import sqlite3
 import subprocess
 import threading
 import time
 from pathlib import Path
 
+import pytest
+
 from slack_conductor.config import Config
+from slack_conductor.headless.disk import DISK_WAIT_DETAIL, DiskPressure, DiskReserve
+from slack_conductor.headless.runtime import HeadlessRuntime
 from slack_conductor.poller import Poller
 from slack_conductor.remote import RemoteConductor
-from slack_conductor.remote_client import run_client
+from slack_conductor.remote_client import Dispatcher, run_client
 from slack_conductor.runtime_local import RuntimeProxy
 from slack_conductor.slack_app import Bridge
 from slack_conductor.store import Store
@@ -93,6 +98,20 @@ def test_headless_worker_transports_queue_receipts_poller_files_and_reconnect(
 ):
     repo = _repo(tmp_path)
     binary, calls = _fake_engine(tmp_path)
+    pressure = {"create": True, "launch": True}
+
+    def require(self, *paths):
+        if pressure["create"]:
+            raise DiskPressure(DISK_WAIT_DETAIL)
+
+    def require_launch(self, session):
+        if pressure["launch"]:
+            raise DiskPressure(DISK_WAIT_DETAIL)
+
+    monkeypatch.setattr(DiskReserve, "require", require)
+    monkeypatch.setattr(DiskReserve, "require_launch", require_launch)
+    monkeypatch.setattr("slack_conductor.headless.execution.disk_retry_delay", lambda _: 1)
+    monkeypatch.setattr("slack_conductor.slack_app.disk_retry_delay", lambda _: 1)
     monkeypatch.setenv("WORKER_ENGINE_CALLS", str(calls))
     server_state, client_state = tmp_path / "server", tmp_path / "client"
     server_state.mkdir()
@@ -138,10 +157,43 @@ def test_headless_worker_transports_queue_receipts_poller_files_and_reconnect(
         bridge.receive(first)
         bridge.receive(first)
         assert len(store.rows("SELECT * FROM events")) == 1
+
+        def fail_status_edit(*args):
+            raise RuntimeError("Slack status edit failed")
+
+        with monkeypatch.context() as m:
+            m.setattr(slack, "edit", fail_status_edit)
+            with pytest.raises(RuntimeError, match="Slack status edit failed"):
+                bridge.process(store.next_event())
+        assert store.rows("SELECT state FROM events")[0]["state"] == "pending"
+        eventually(store.next_event)
+        bridge.process(store.next_event())
+        event = store.rows("SELECT * FROM events")[0]
+        assert event["state"] == "pending"
+        assert event["retry_at"] > time.time()
+        assert store.next_event() is None
+        assert server.ready()
+        assert not proxy.sessions()
+        assert any(DISK_WAIT_DETAIL in text for _, text in slack.edits)
+        with pytest.raises(DiskPressure):
+            proxy.create("local-low-disk", {})
+
+        pressure["create"] = False
+        eventually(store.next_event)
         bridge.process(store.next_event())
         status = store.rows("SELECT * FROM statuses")[0]
         sid, wid = status["session_id"], status["workspace_id"]
         assert sid and wid and len(store.rows("SELECT * FROM statuses")) == 1
+        eventually(
+            lambda: server.db.receipt(sid, status["prompt"]).get("wait_reason") == "disk_pressure"
+        )
+        slack.edits.clear()
+        bridge.poller.tick()
+        assert any(DISK_WAIT_DETAIL in text for _, text in slack.edits)
+        assert not calls.exists()
+        assert server.ready()
+        assert server.db.session(sid)["status"] == "idle"
+        pressure["launch"] = False
         eventually(lambda: len(calls.read_text().splitlines()) == 1 if calls.exists() else False)
         eventually(lambda: proxy.observe(sid, view="snapshot")["rest"]["confirmed"])
         assert server.db.pickup(sid, status["prompt"])
@@ -152,7 +204,8 @@ def test_headless_worker_transports_queue_receipts_poller_files_and_reconnect(
         assert store.status(status["id"])["result"] == "headless answer"
         assert any("headless answer" in text for _, text in slack.edits)
 
-        # Duplicate durable submit returns the same receipt and never reruns the prompt.
+        # A resumed native session also waits, and a repeated submission is still idempotent.
+        pressure["launch"] = True
         sent = proxy.submit(
             "repeat", sid, "m-repeat", "r-repeat", "follow-up", {"send_mode": "queue"}
         )
@@ -160,6 +213,11 @@ def test_headless_worker_transports_queue_receipts_poller_files_and_reconnect(
             proxy.submit("repeat", sid, "m-repeat", "r-repeat", "follow-up", {"send_mode": "queue"})
             == sent
         )
+        eventually(
+            lambda: server.db.receipt(sid, "follow-up").get("wait_reason") == "disk_pressure"
+        )
+        assert len(calls.read_text().splitlines()) == 1
+        pressure["launch"] = False
         eventually(lambda: len(calls.read_text().splitlines()) == 2)
         eventually(lambda: proxy.observe(sid, view="snapshot")["rest"]["confirmed"])
         assert (
@@ -220,3 +278,38 @@ def test_headless_worker_transports_queue_receipts_poller_files_and_reconnect(
 def _tick_complete(poller: Poller, store: Store, status_id: int):
     poller.tick()
     return store.status(status_id)["state"] == "complete"
+
+
+@pytest.mark.parametrize("stage", ["begin", "finish"])
+def test_full_transport_receipt_retries_headless_create_without_duplicate(
+    tmp_path, monkeypatch, stage
+):
+    config = Config(
+        state_dir=tmp_path / "state",
+        repo=_repo(tmp_path),
+        workspace_root=tmp_path / "workspaces",
+        claude_binary="true",
+    )
+    runtime = HeadlessRuntime(config)
+    monkeypatch.setattr(runtime, "ready", lambda: True)
+    dispatcher = Dispatcher(config, None, runtime)
+    message = {
+        "method": "runtime.create",
+        "args": {"command_id": "request", "spec": {}},
+        "key": "request",
+    }
+    original = getattr(dispatcher.receipts, stage)
+
+    def full(*args):
+        exc = sqlite3.OperationalError("database or disk is full")
+        exc.sqlite_errorcode = sqlite3.SQLITE_FULL
+        raise exc
+
+    monkeypatch.setattr(dispatcher.receipts, stage, full)
+    assert dispatcher.execute(message) == {"retry": True, "retry_reason": "disk_pressure"}
+    assert len(runtime.sessions()) == (1 if stage == "finish" else 0)
+    monkeypatch.setattr(dispatcher.receipts, stage, original)
+    response = dispatcher.execute(message)
+    assert len(runtime.sessions()) == 1
+    assert response["value"]["session_id"] == runtime.sessions()[0]["session_id"]
+    assert dispatcher.execute(message) == response

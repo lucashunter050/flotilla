@@ -9,6 +9,7 @@ from slack_bolt.adapter.socket_mode import SocketModeHandler as BoltSocketModeHa
 
 from .conductor.journal import Unconfirmed
 from .connection_health import ConnectionHealth
+from .headless.disk import DISK_WAIT_DETAIL, DISK_WAIT_REASON, DiskPressure, disk_retry_delay
 from .intake import audit
 from .intake_recovery import IntakeRecovery
 from .monitoring import write_service_status
@@ -370,6 +371,17 @@ class Bridge:
         except SubmissionRejected as exc:
             self.store.update(status_id, note=exc.note_prefix + str(exc))
             self.store.execute("UPDATE events SET state='failed' WHERE key=?", (key,))
+        except DiskPressure:
+            delay = disk_retry_delay(envelope.get("disk_retry_delay", 0))
+            self.store.execute(
+                "UPDATE events SET state='pending',retry_at=?,disk_retry_delay=? WHERE key=?",
+                (time.time() + delay, delay, key),
+            )
+            if status_id:
+                status = self.store.status(status_id)
+                if status["status_ts"] and status["latest"] != DISK_WAIT_REASON:
+                    self.slack.edit(status, render("queued", detail=DISK_WAIT_DETAIL))
+                    self.store.update(status_id, latest=DISK_WAIT_REASON)
         except Unconfirmed:
             self.store.execute(
                 "UPDATE events SET state='pending',retry_at=? WHERE key=?", (time.time() + 5, key)
@@ -383,6 +395,7 @@ class Bridge:
                     self.store.status(status_id),
                     render("reconnecting", "Your message is saved; waiting for the client."),
                 )
+                self.store.update(status_id, latest="reconnecting")
         except Exception as exc:
             log.exception("Slack event action failed: %s", key)
             message = f"error: {exc}"

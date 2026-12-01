@@ -46,6 +46,12 @@ class Store:
             conn.executescript(SCHEMA)
             if "retry_at" not in {row[1] for row in conn.execute("PRAGMA table_info(events)")}:
                 conn.execute("ALTER TABLE events ADD COLUMN retry_at REAL NOT NULL DEFAULT 0")
+            if "disk_retry_delay" not in {
+                row[1] for row in conn.execute("PRAGMA table_info(events)")
+            }:
+                conn.execute(
+                    "ALTER TABLE events ADD COLUMN disk_retry_delay INTEGER NOT NULL DEFAULT 0"
+                )
             if "control" not in {row[1] for row in conn.execute("PRAGMA table_info(events)")}:
                 conn.execute("ALTER TABLE events ADD COLUMN control TEXT")
             columns = {row[1] for row in conn.execute("PRAGMA table_info(statuses)")}
@@ -150,7 +156,7 @@ class Store:
                             WHEN s.state='failed' OR (s.state IN ('delivering', 'complete')
                                 AND json_extract(s.tracking, '$.phase')='failed') THEN 'failed'
                             WHEN s.state='active' THEN 'running'
-                            WHEN s.state='waiting' AND s.latest='queued' THEN 'queued'
+                            WHEN s.state='waiting' AND s.latest IN ('queued','disk_pressure') THEN 'queued'
                             WHEN s.state='waiting' THEN 'starting'
                             WHEN s.state='delivering' THEN 'delivering'
                             ELSE 'idle'
