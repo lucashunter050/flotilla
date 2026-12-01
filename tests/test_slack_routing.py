@@ -1,5 +1,6 @@
 import hashlib
 import json
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from threading import Barrier
@@ -658,23 +659,38 @@ def test_unregistered_user_gets_private_guide_without_thread_claim(tmp_path):
     [("queue", "", "steer"), ("steer", "", "steer"), ("steer", "[queue]", "queue")],
 )
 def test_first_headless_prompt_uses_client_settings(
-    tmp_path, monkeypatch, default_mode, selector, expected_mode
+    tmp_path, default_mode, selector, expected_mode
 ):
     bridge, endpoints = setup(tmp_path)
     client_id = register(bridge, endpoints, "U2", "1" * 32, backend="headless")
     peer = endpoints[client_id]
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "initial",
+        ],
+        check=True,
+    )
     runtime = HeadlessRuntime(
         replace(
             peer.config,
+            repo=repo,
             workspace_root=tmp_path,
             claude_binary="true",
             engine_model="sonnet",
             send_mode=default_mode,
         )
-    )
-    monkeypatch.setattr(
-        "slack_conductor.headless.runtime.subprocess.run",
-        lambda argv, **kwargs: None,
     )
 
     def create(key, options):
