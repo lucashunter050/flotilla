@@ -958,3 +958,91 @@ def test_codex_native_default_is_independent_of_configured_claude_model(tmp_path
         assert [json.loads(line)[1]["model"] for line in threads] == ["discovered-codex"] * 2
     finally:
         runtime.shutdown()
+
+
+def test_checkout_failure_isolated_and_same_command_can_retry(tmp_path, monkeypatch):
+    from slack_conductor.headless import checkout
+    from slack_conductor.remote_client import Dispatcher
+
+    config, _ = _fixture(tmp_path)
+    runtime = HeadlessRuntime(config)
+    runtime.start({})
+    dispatcher = Dispatcher(config, None, runtime)
+    create = {
+        "key": "create-a",
+        "method": "runtime.create",
+        "args": {"command_id": "create-a", "spec": {}},
+    }
+    run = subprocess.run
+
+    def disk_full(*args, **kwargs):
+        if "worktree" in args[0] and "add" in args[0]:
+            raise subprocess.CalledProcessError(
+                128, args[0], stderr=b"fatal: No space left on device"
+            )
+        return run(*args, **kwargs)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(checkout.subprocess, "run", disk_full)
+            assert dispatcher.execute(create).get("retry") is True
+            assert runtime.sessions() == []
+            assert dispatcher.execute({"method": "runtime.probe", "args": {}})["value"]["ready"]
+        created = dispatcher.execute(create)
+        assert "session_id" in created["value"]
+        assert dispatcher.execute(create) == created
+        assert len(runtime.sessions()) == 1
+    finally:
+        runtime.shutdown()
+
+
+def test_failed_git_hook_preserves_checkout_and_keeps_worker_ready(tmp_path):
+    from slack_conductor.remote_client import Dispatcher
+
+    config, _ = _fixture(tmp_path)
+    hook = config.repo / ".git/hooks/post-checkout"
+    hook.write_text("#!/bin/sh\nprintf draft > user-file\necho private-hook-output >&2\nexit 1\n")
+    hook.chmod(0o700)
+    runtime = HeadlessRuntime(config)
+    runtime.start({})
+    dispatcher = Dispatcher(config, None, runtime)
+    try:
+        failed = dispatcher.execute(
+            {"key": "a", "method": "runtime.create", "args": {"command_id": "a", "spec": {}}}
+        )
+        assert "checkout" in failed["error"] and "private-hook-output" not in failed["error"]
+        assert runtime.sessions() == []
+        assert [
+            p.read_text() for p in config.workspace_root.glob("headless-sessions/*/user-file")
+        ] == ["draft"]
+        hook.unlink()
+        created = dispatcher.execute(
+            {"key": "b", "method": "runtime.create", "args": {"command_id": "b", "spec": {}}}
+        )
+        assert "session_id" in created["value"]
+    finally:
+        runtime.shutdown()
+
+
+def test_successful_checkout_survives_failed_binding_commit(tmp_path, monkeypatch):
+    config, _ = _fixture(tmp_path)
+    runtime = HeadlessRuntime(config)
+    hook = config.repo / ".git/hooks/post-checkout"
+    hook.write_text("#!/bin/sh\necho ran >> hook-runs\n")
+    hook.chmod(0o700)
+
+    def fail_commit(*args):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime.store, "record", fail_commit)
+        with pytest.raises(sqlite3.OperationalError):
+            runtime.create("same-command", {})
+    assert runtime.sessions() == []
+    restarted = HeadlessRuntime(config)
+    with pytest.raises(RuntimeError, match="does not match"):
+        restarted.create("same-command", {"model": "different"})
+    created = restarted.create("same-command", {})
+    path = Path(restarted.describe(created["session_id"])["path"])
+    assert (path / "hook-runs").read_text() == "ran\n"
+    assert not list(config.state_dir.glob("checkout-*.ready"))

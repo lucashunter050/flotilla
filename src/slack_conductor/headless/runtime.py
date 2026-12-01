@@ -2,7 +2,6 @@
 
 import json
 import shutil
-import subprocess
 import threading
 import uuid
 from functools import wraps
@@ -12,6 +11,7 @@ from ..remote_files import AssetSource
 from ..runtime import RUNTIME_VERSION, Unsupported
 from ..runtime_log import CursorExpired, EventLog
 from .archive import reclaim_worktree
+from .checkout import prepared_worktree
 from .engines import CLAUDE_EFFORTS
 from .execution import TERMINAL_JOB_STATES, Execution
 from .observations import observe as observe_view
@@ -334,16 +334,8 @@ class HeadlessRuntime(Execution):
         workspace_id = sid
         native_id = str(uuid.uuid4()) if engine == "claude" else None
         path = Path(self.config.workspace_root) / "headless-sessions" / sid
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if path.exists():
-            raise RuntimeError("Workspace exists without a completed headless journal entry")
-        subprocess.run(
-            ["git", "-C", str(repo), "worktree", "add", "--detach", str(path), "HEAD"],
-            check=True,
-            capture_output=True,
-        )
         value = {"session_id": sid, "workspace_id": workspace_id, "spec": effective}
-        with self.store.connect() as db:
+        with prepared_worktree(self.state_dir, repo, path, spec), self.store.connect() as db:
             db.execute(
                 "INSERT INTO sessions(id,workspace_id,path,engine,native_id,spec) VALUES (?,?,?,?,?,?)",
                 (sid, workspace_id, str(path), engine, native_id, json.dumps(effective)),
