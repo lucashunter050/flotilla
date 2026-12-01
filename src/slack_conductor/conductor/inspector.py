@@ -253,6 +253,12 @@ class Inspector:
             Quartz.CGEventSetFlags(event, Quartz.kCGEventFlagMaskCommand)
             Quartz.CGEventPostToPid(self.pid, event)
 
+    def soft_return(self):
+        for down in (True, False):
+            event = Quartz.CGEventCreateKeyboardEvent(None, 36, down)
+            Quartz.CGEventSetFlags(event, Quartz.kCGEventFlagMaskShift)
+            Quartz.CGEventPostToPid(self.pid, event)
+
     def type_text(self, text):
         # A Unicode text event carries embedded newlines without pressing Return,
         # and targets Conductor directly without touching the system clipboard.
@@ -260,7 +266,6 @@ class Inspector:
             event = Quartz.CGEventCreateKeyboardEvent(None, 0, down)
             Quartz.CGEventSetFlags(event, 0)
             if down:
-                Quartz.CGEventKeyboardSetUnicodeString(
-                    event, len(text.encode("utf-16-le")) // 2, text
-                )
+                Quartz.CGEventSetFlags(event, 0)
+            Quartz.CGEventKeyboardSetUnicodeString(event, len(text.encode("utf-16-le")) // 2, text)
             Quartz.CGEventPostToPid(self.pid, event)
