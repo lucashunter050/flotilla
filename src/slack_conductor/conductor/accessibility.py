@@ -28,6 +28,10 @@ class AccessibilityPasteRejected(AccessibilityRejected):
         )
 
 
+class _ClipboardUnavailable(AccessibilityPasteRejected):
+    """No paste has been attempted and the clipboard has not been modified."""
+
+
 class AccessibilityWaiting(AccessibilityRejected):
     def __init__(self):
         super().__init__("Waiting for Conductor to finish background work or resume the turn")
@@ -81,14 +85,14 @@ def _clipboard_text(text):
     }
     existing = [(item, tuple(item.types())) for item in board.pasteboardItems() or []]
     if any(protected.intersection(kinds) for _, kinds in existing):
-        raise AccessibilityPasteRejected()
+        raise _ClipboardUnavailable()
     previous = []
     for item, kinds in existing:
         snapshot = NSPasteboardItem.alloc().init()
         for kind in kinds:
             data = item.dataForType_(kind)
             if data is None or not snapshot.setData_forType_(data, kind):
-                raise AccessibilityPasteRejected()
+                raise _ClipboardUnavailable()
         previous.append(snapshot)
     value = NSPasteboardItem.alloc().init()
     if not (
@@ -96,9 +100,9 @@ def _clipboard_text(text):
         and value.setData_forType_(b"", "org.nspasteboard.ConcealedType")
         and value.setData_forType_(b"", "org.nspasteboard.TransientType")
     ):
-        raise AccessibilityPasteRejected()
+        raise _ClipboardUnavailable()
     if board.changeCount() != initial:
-        raise AccessibilityPasteRejected()
+        raise _ClipboardUnavailable()
     owned = board.prepareForNewContentsWithOptions_(NSPasteboardContentsCurrentHostOnly)
 
     def verify():
@@ -262,16 +266,17 @@ class _Composer:
                 )
             self.app.set(editor, "AXFocused", True)
 
-            def verify_editor():
+            def verify_editor(*, empty=True):
                 current, _, draft = confirm()
                 if (
                     current != editor
-                    or draft
+                    or (empty and draft)
                     or not self.attr(editor, "AXFocused")
                     or self.attr(self.app.app, "AXFocusedUIElement") != editor
                     or self.app.focused_pid() != self.app.pid
                 ):
                     raise AccessibilityRejected("Conductor editor or focus changed before paste")
+                return draft
 
             verify_editor()
             bar = self.attr(self.app.app, "AXMenuBar")
@@ -288,18 +293,53 @@ class _Composer:
                     raise AccessibilityRejected("Conductor did not preserve the pasted text")
                 return draft if self.enabled(button) else None
 
-            with _clipboard_text(prompt) as verify_clipboard:
-                verify_editor()
-                verify_clipboard()
-                self.app.press(paste)
-                draft = self.app.wait(
-                    pasted, AccessibilityRejected("Conductor did not confirm the native paste")
-                )
-                verify_clipboard()
-                return draft
+            try:
+                with _clipboard_text(prompt) as verify_clipboard:
+                    verify_editor()
+                    verify_clipboard()
+                    self.app.press(paste)
+                    draft = self.app.wait(
+                        pasted, AccessibilityRejected("Conductor did not confirm the native paste")
+                    )
+                    verify_clipboard()
+                    return draft
+            except _ClipboardUnavailable:
+                # The general pasteboard still belongs to another app. Enter the
+                # original text through the same verified editor without copying it.
+                return self._type_multiline(prompt, lambda: verify_editor(empty=False))
         finally:
             if previous != self.app.pid and self.app.focused_pid() == self.app.pid:
                 self.app.activate(previous, only_if=self.app.pid)
+
+    def _type_multiline(self, prompt, read_draft):
+        if any(ord(char) < 32 and char != "\n" for char in prompt):
+            raise AccessibilityPasteRejected()
+
+        def matches(draft, text):
+            if not text:
+                return draft == ""
+            projection = re.sub(r"\n{2,}", "\n", text)
+            return draft in (text, projection, text + "\n", projection + "\n")
+
+        expected = ""
+        # Eight code points fit in one Quartz event even for surrogate pairs.
+        for piece in re.findall(r"\n|[^\n]{1,8}", prompt):
+            if not matches(read_draft(), expected):
+                raise AccessibilityRejected("The Conductor draft changed during text entry")
+            if piece == "\n":
+                self.app.soft_return()
+            else:
+                self.app.type_text(piece)
+            expected += piece
+            self.app.wait(
+                lambda expected=expected: matches(read_draft(), expected),
+                AccessibilityRejected("Conductor did not confirm the typed text"),
+                timeout=2,
+            )
+        draft = read_draft()
+        if not matches(draft, prompt):
+            raise AccessibilityRejected("The Conductor draft changed after text entry")
+        return draft
 
     def enabled(self, button):
         return button is not None and self.attr(button, "AXEnabled") is True

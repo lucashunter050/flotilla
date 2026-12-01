@@ -720,3 +720,24 @@ def test_multiline_paste_waits_for_one_activation_and_respects_new_foreground(
         ]
         composer.app.press.assert_called_once_with("paste")
         clipboard.assert_called_once_with(prompt)
+
+
+def test_clipboard_free_text_entry_verifies_the_editor_before_each_piece():
+    from unittest.mock import Mock
+
+    from slack_conductor.conductor.accessibility import _Composer
+
+    composer = _Composer.__new__(_Composer)
+    composer.app = Mock()
+    draft = []
+    composer.app.type_text.side_effect = draft.append
+    composer.app.soft_return.side_effect = lambda: draft.append("\n")
+    composer.app.wait.side_effect = lambda predicate, *args, **kw: predicate()
+    prompt = "αβγδεζηθικ🎈\n\nsecond line"
+    assert composer._type_multiline(prompt, lambda: "".join(draft)) == prompt
+    assert (
+        max(len(c.args[0].encode("utf-16-le")) for c in composer.app.type_text.call_args_list) <= 32
+    )
+    with pytest.raises(AccessibilityRejected, match="draft changed"):
+        composer._type_multiline("wrong editor", lambda: "user draft")
+    assert "".join(draft) == prompt
