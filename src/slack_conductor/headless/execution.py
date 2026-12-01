@@ -13,6 +13,7 @@ from pathlib import Path
 
 from .claude_stream import ClaudeStream
 from .codex_server import CodexServer, text_input
+from .disk import DiskPressure, disk_retry_delay
 from .engines import codex_notification, codex_thread_options, command, decode
 from .process_host import launch, terminate
 
@@ -23,7 +24,7 @@ log = logging.getLogger(__name__)
 
 def _journal_storage_error(exc):
     if isinstance(exc, OSError):
-        return exc.errno == errno.ENOSPC
+        return exc.errno in {errno.ENOSPC, errno.EDQUOT}
     return isinstance(exc, sqlite3.OperationalError) and getattr(
         exc, "sqlite_errorcode", 0
     ) & 0xFF in {sqlite3.SQLITE_FULL, sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_IOERR}
@@ -48,30 +49,65 @@ class Execution:
 
     def _dispatch_loop(self):
         while not self._stop.is_set():
-            turn = self.store.next_turn()
-            if turn is None:
+            try:
+                dispatched = self._dispatch_turn()
+            except (OSError, sqlite3.OperationalError) as exc:
+                if not _journal_storage_error(exc):
+                    raise
+                log.warning("Headless dispatcher journal unavailable: %s", exc)
+                self._stop.wait(5)
+                continue
+            if not dispatched:
                 self._wake.wait(0.5)
                 self._wake.clear()
-                continue
-            sid = turn["session_id"]
-            with self._lock:
-                if self._stop.is_set():
-                    return
-                if sid in self._workers and self._workers[sid].is_alive():
-                    self._wake.wait(0.1)
-                    continue
-                with self.store.connect() as db:
-                    claimed = db.execute(
-                        "UPDATE turns SET state='launching' WHERE id=? AND state='queued' "
-                        "AND EXISTS (SELECT 1 FROM sessions WHERE id=? AND state='active' AND activity='idle')",
-                        (turn["id"], sid),
-                    ).rowcount
-                    if not claimed:
-                        continue
-                    db.execute("UPDATE sessions SET activity='working' WHERE id=?", (sid,))
-                worker = threading.Thread(target=self._run_turn, args=(turn,), daemon=True)
-                self._workers[sid] = worker
-                worker.start()
+
+    def _dispatch_turn(self):
+        turn = self.store.next_turn(time.time())
+        if turn is None:
+            return False
+        sid = turn["session_id"]
+        with self._lock:
+            if self._stop.is_set() or (sid in self._workers and self._workers[sid].is_alive()):
+                return False
+            session = self._session(sid)
+            if session["state"] != "active" or session["activity"] != "idle":
+                return True
+            try:
+                self.disk.require_launch(session)
+            except DiskPressure:
+                self._wait_for_disk(turn, "queued")
+                return True
+            except OSError:
+                # The launch path will report filesystem access failures for this turn.
+                pass
+            with self.store.connect() as db:
+                claimed = db.execute(
+                    "UPDATE turns SET state='launching',disk_retry_at=0 "
+                    "WHERE id=? AND state='queued' "
+                    "AND EXISTS (SELECT 1 FROM sessions WHERE id=? AND state='active' AND activity='idle')",
+                    (turn["id"], sid),
+                ).rowcount
+                if not claimed:
+                    return True
+                db.execute("UPDATE sessions SET activity='working' WHERE id=?", (sid,))
+            worker = threading.Thread(target=self._run_turn, args=(turn,), daemon=True)
+            self._workers[sid] = worker
+            worker.start()
+            return True
+
+    def _wait_for_disk(self, turn, state):
+        delay = disk_retry_delay(turn["disk_retry_delay"])
+        with self.store.connect() as db:
+            deferred = db.execute(
+                "UPDATE turns SET state='queued',disk_retry_at=?,disk_retry_delay=? "
+                "WHERE id=? AND state=?",
+                (time.time() + delay, delay, turn["id"], state),
+            ).rowcount
+            if deferred and state == "launching":
+                db.execute(
+                    "UPDATE sessions SET activity='idle' WHERE id=? AND state='active'",
+                    (turn["session_id"],),
+                )
 
     def _run_turn(self, turn):
         try:
@@ -144,7 +180,17 @@ class Execution:
                     transcript = config_dir / "projects" / project / f"{session['native_id']}.jsonl"
                     if not transcript.exists():
                         fresh_transcript = transcript
-                process = launch(args, session["path"], duplex=True)
+                try:
+                    self.disk.require_launch(current)
+                    process = launch(args, session["path"], duplex=True)
+                except DiskPressure:
+                    self._wait_for_disk(turn, "launching")
+                    return
+                except OSError as exc:
+                    if exc.errno not in {errno.ENOSPC, errno.EDQUOT}:
+                        raise
+                    self._wait_for_disk(turn, "launching")
+                    return
                 self._processes[sid] = process
                 if is_codex:
                     channel = CodexServer(process)

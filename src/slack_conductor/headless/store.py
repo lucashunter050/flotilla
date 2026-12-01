@@ -36,8 +36,12 @@ class Store:
                     PRIMARY KEY(session_id,id)
                 );
             """)
-            if "segment_id" not in {row["name"] for row in db.execute("PRAGMA table_info(turns)")}:
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(turns)")}
+            if "segment_id" not in columns:
                 db.execute("ALTER TABLE turns ADD COLUMN segment_id TEXT REFERENCES turns(id)")
+            for name, sql_type in (("disk_retry_at", "REAL"), ("disk_retry_delay", "INTEGER")):
+                if name not in columns:
+                    db.execute(f"ALTER TABLE turns ADD COLUMN {name} {sql_type} NOT NULL DEFAULT 0")
         self.path.chmod(0o600)
 
     @contextmanager
@@ -82,14 +86,18 @@ class Store:
             (command_id, operation, json.dumps(arguments), json.dumps(result)),
         )
 
-    def next_turn(self):
+    def next_turn(self, now):
         with self.connect() as db:
             row = db.execute(
                 "SELECT turns.* FROM turns JOIN sessions ON sessions.id=turns.session_id "
                 "WHERE turns.state='queued' AND sessions.state='active' "
-                "AND sessions.activity='idle' "
+                "AND sessions.activity='idle' AND turns.disk_retry_at<=? "
+                "AND NOT EXISTS (SELECT 1 FROM turns earlier WHERE "
+                "earlier.session_id=turns.session_id AND earlier.state='queued' "
+                "AND earlier.rowid<turns.rowid) "
                 "AND NOT EXISTS (SELECT 1 FROM turns running WHERE "
                 "running.session_id=turns.session_id AND running.state IN ('launching','running')) "
-                "ORDER BY turns.rowid LIMIT 1"
+                "ORDER BY turns.rowid LIMIT 1",
+                (now,),
             ).fetchone()
             return self.row(row)

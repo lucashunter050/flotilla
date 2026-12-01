@@ -1,8 +1,10 @@
 """Compatibility observation views over the headless event and session journals."""
 
+import sqlite3
 import time
 
 from ..runtime import RUNTIME_VERSION
+from .disk import DISK_WAIT_REASON, is_disk_full
 
 VIEWS = frozenset(
     {"all", "snapshot", "events", "workspace", "cursor", "receipt", "later_input", "latest_segment"}
@@ -28,6 +30,14 @@ def observe(runtime, session_id, after=0, prompt=None, segment_id=None, view="al
             ).fetchone()
             if prompt is not None
             else None
+        )
+        disk_wait = (
+            receipt is not None
+            and receipt["state"] == "queued"
+            and db.execute(
+                "SELECT 1 FROM turns WHERE session_id=? AND state='queued' AND disk_retry_at>0",
+                (session_id,),
+            ).fetchone()
         )
         latest = db.execute(
             "SELECT id,state,result_seq FROM turns WHERE session_id=? AND pickup_seq IS NOT NULL AND segment_id IS NULL "
@@ -80,7 +90,11 @@ def observe(runtime, session_id, after=0, prompt=None, segment_id=None, view="al
     if storage_loss:
         snapshot["runtime"]["storage_interrupted_turn"] = storage_loss["id"]
     if view in {"all", "snapshot"}:
-        runtime.events.snapshot(session_id, snapshot)
+        try:
+            runtime.events.snapshot(session_id, snapshot)
+        except (OSError, sqlite3.OperationalError) as exc:
+            if not is_disk_full(exc):
+                raise
     return {
         "version": RUNTIME_VERSION,
         "session_id": session_id,
@@ -99,7 +113,7 @@ def observe(runtime, session_id, after=0, prompt=None, segment_id=None, view="al
         else page["cursor"]
         if page
         else after,
-        "receipt": _receipt(receipt) if prompt is not None else None,
+        "receipt": _receipt(receipt, disk_wait=bool(disk_wait)) if prompt is not None else None,
         "later_input": bool(later) if view == "later_input" else None,
         "latest_segment": latest["id"] if latest and view == "latest_segment" else None,
         "has_more": page["has_more"] if page else False,
@@ -109,7 +123,7 @@ def observe(runtime, session_id, after=0, prompt=None, segment_id=None, view="al
     }
 
 
-def _receipt(turn):
+def _receipt(turn, *, disk_wait):
     if turn is None:
         return {"state": "received", "seq": None, "segment_id": None}
     if turn["pickup_seq"] is not None:
@@ -122,4 +136,7 @@ def _receipt(turn):
         state = {"steering": "pending"}.get(turn["state"], turn["state"])
     else:
         state = "launch_unconfirmed" if turn["state"] == "attention" else "queued"
-    return {"state": state, "seq": None, "segment_id": None}
+    value = {"state": state, "seq": None, "segment_id": None}
+    if disk_wait:
+        value["wait_reason"] = DISK_WAIT_REASON
+    return value

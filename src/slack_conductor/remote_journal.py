@@ -58,7 +58,12 @@ class Receipts:
 
     def bind(self, bindings):
         with self.connect() as c:
-            c.executemany("INSERT OR REPLACE INTO bindings VALUES (?,?)", bindings.items())
+            c.executemany(
+                "INSERT INTO bindings VALUES (?,?) "
+                "ON CONFLICT(session_id) DO UPDATE SET workspace_id=excluded.workspace_id "
+                "WHERE workspace_id!=excluded.workspace_id",
+                bindings.items(),
+            )
 
     def bindings(self):
         with self.connect() as c:
