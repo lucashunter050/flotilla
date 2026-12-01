@@ -13,6 +13,7 @@ import pytest
 
 from slack_conductor.headless.process_host import launch, terminate
 from slack_conductor.headless.runtime import HeadlessRuntime
+from slack_conductor.headless.store import Store
 from slack_conductor.runtime import Unsupported
 
 ENGINE_SCRIPT = """#!/usr/bin/env python3
@@ -511,9 +512,49 @@ def test_ambiguous_restart_blocks_replay_and_steering(tmp_path, monkeypatch):
     restarted.shutdown()
 
 
-@pytest.mark.parametrize("code", [sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_FULL])
+def test_retries_busy_commit_without_replaying_transaction(tmp_path, monkeypatch):
+    store = Store(tmp_path / "headless.sqlite")
+    connect = sqlite3.connect
+    attempts = []
+    reader = connect(store.path)
+    reader.execute("BEGIN")
+    reader.execute("SELECT id FROM commands").fetchall()
+
+    class ShortTimeoutWriter(sqlite3.Connection):
+        def commit(self):
+            attempts.append(self.in_transaction)
+            try:
+                super().commit()
+            except sqlite3.OperationalError as exc:
+                assert exc.sqlite_errorcode == sqlite3.SQLITE_BUSY
+                reader.rollback()
+                raise
+
+    monkeypatch.setattr(
+        sqlite3,
+        "connect",
+        lambda path, **_: connect(path, timeout=0, factory=ShortTimeoutWriter),
+    )
+    try:
+        with store.connect() as writer:
+            Store.record(writer, "one", "create", {}, {"accepted": True})
+        assert attempts == [True, True]
+        assert store.command("one", "create", {}) == {"accepted": True}
+    finally:
+        reader.close()
+
+
+@pytest.mark.parametrize(
+    "code, failing_event",
+    [
+        (sqlite3.SQLITE_CANTOPEN, "result"),
+        (sqlite3.SQLITE_FULL, "result"),
+        (sqlite3.SQLITE_BUSY, "result"),
+        (sqlite3.SQLITE_BUSY, "input"),
+    ],
+)
 def test_recovers_storage_loss_without_relaunching_or_publishing_result(
-    tmp_path, monkeypatch, code
+    tmp_path, monkeypatch, code, failing_event
 ):
     config, calls = _fixture(tmp_path)
     monkeypatch.setenv("HEADLESS_CALLS", str(calls))
@@ -532,7 +573,7 @@ def test_recovers_storage_loss_without_relaunching_or_publishing_result(
         return exc
 
     def append_event(session_id, row, **kwargs):
-        if row["event"]["kind"] == "result":
+        if row["event"]["kind"] == failing_event:
             raise storage_error()
         return append(session_id, row, **kwargs)
 
@@ -549,14 +590,16 @@ def test_recovers_storage_loss_without_relaunching_or_publishing_result(
         assert waiting_for_disk.wait(5)
         assert not runtime._processes
         assert runtime.store.session(sid)["activity"] == "working"
-        assert (
-            runtime.observe(sid, view="receipt", prompt="first")["receipt"]["state"] == "picked_up"
-        )
+        picked_up = failing_event == "result"
+        receipt = runtime.observe(sid, view="receipt", prompt="first")["receipt"]
+        assert receipt["state"] == ("picked_up" if picked_up else "queued")
         storage_available.set()
         _wait(lambda: runtime.store.session(sid)["activity"] == "attention")
         view = runtime.observe(sid)
         first = runtime.observe(sid, view="receipt", prompt="first")["receipt"]
-        assert view["snapshot"]["runtime"]["storage_interrupted_turn"] == first["segment_id"]
+        assert first["state"] == ("picked_up" if picked_up else "launch_unconfirmed")
+        if picked_up:
+            assert view["snapshot"]["runtime"]["storage_interrupted_turn"] == first["segment_id"]
         assert view["snapshot"]["status"] == "needs_user_input"
         assert not view["snapshot"]["runtime"]["jobs"]
         assert not view["rest"]["confirmed"]
@@ -840,6 +883,11 @@ def test_interrupt_cancels_queue_and_new_submit_resumes(tmp_path, monkeypatch):
     with runtime.store.connect() as db:
         states = [row[0] for row in db.execute("SELECT state FROM turns ORDER BY rowid")]
     assert states == ["cancelled", "cancelled"]
+    assert runtime.observe(sid, view="receipt", prompt="later")["receipt"] == {
+        "state": "launch_unconfirmed",
+        "seq": None,
+        "segment_id": None,
+    }
     assert len(calls.read_text().splitlines()) == 1
     runtime.submit("fresh", sid, "m3", "r3", "fresh", {"send_mode": "queue"})
     _wait(lambda: len(calls.read_text().splitlines()) == 2)

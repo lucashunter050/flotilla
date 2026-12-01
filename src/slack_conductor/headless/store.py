@@ -6,6 +6,13 @@ from contextlib import contextmanager
 from pathlib import Path
 
 
+def is_busy(exc):
+    return (
+        isinstance(exc, sqlite3.OperationalError)
+        and (getattr(exc, "sqlite_errorcode", 0) & 0xFF) == sqlite3.SQLITE_BUSY
+    )
+
+
 class Store:
     def __init__(self, path):
         self.path = Path(path)
@@ -51,8 +58,16 @@ class Store:
         db.execute("PRAGMA synchronous=FULL")
         db.execute("PRAGMA foreign_keys=ON")
         try:
-            with db:
-                yield db
+            yield db
+            if db.in_transaction:
+                try:
+                    db.commit()
+                except sqlite3.OperationalError as exc:
+                    if not is_busy(exc) or not db.in_transaction:
+                        raise
+                    # A busy COMMIT leaves this transaction intact. Retry once
+                    # with the connection's busy timeout, without rerunning the body.
+                    db.commit()
         finally:
             db.close()
 

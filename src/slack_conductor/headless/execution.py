@@ -16,18 +16,22 @@ from .codex_server import CodexServer, text_input
 from .disk import DiskPressure, disk_retry_delay
 from .engines import codex_notification, codex_thread_options, command, decode
 from .process_host import launch, terminate
+from .store import is_busy
 
 TERMINAL_JOB_STATES = {"completed", "failed", "stopped", "cancelled", "canceled", "interrupted"}
 CALLBACK_START_GRACE = 5
 log = logging.getLogger(__name__)
 
 
-def _journal_storage_error(exc):
+def _journal_unavailable(exc):
     if isinstance(exc, OSError):
         return exc.errno in {errno.ENOSPC, errno.EDQUOT}
-    return isinstance(exc, sqlite3.OperationalError) and getattr(
-        exc, "sqlite_errorcode", 0
-    ) & 0xFF in {sqlite3.SQLITE_FULL, sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_IOERR}
+    return (
+        is_busy(exc)
+        or isinstance(exc, sqlite3.OperationalError)
+        and getattr(exc, "sqlite_errorcode", 0) & 0xFF
+        in {sqlite3.SQLITE_FULL, sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_IOERR}
+    )
 
 
 class Execution:
@@ -52,7 +56,7 @@ class Execution:
             try:
                 dispatched = self._dispatch_turn()
             except (OSError, sqlite3.OperationalError) as exc:
-                if not _journal_storage_error(exc):
+                if not _journal_unavailable(exc):
                     raise
                 log.warning("Headless dispatcher journal unavailable: %s", exc)
                 self._stop.wait(5)
@@ -113,7 +117,7 @@ class Execution:
         try:
             self._execute_turn(turn)
         except (OSError, sqlite3.OperationalError) as exc:
-            if not _journal_storage_error(exc):
+            if not _journal_unavailable(exc):
                 raise
             log.warning("Headless journal unavailable for turn %s: %s", turn["id"], exc)
             delay = 0.5
@@ -121,7 +125,7 @@ class Execution:
                 try:
                     self._settle_storage_loss(turn)
                 except (OSError, sqlite3.OperationalError) as recovery_error:
-                    if not _journal_storage_error(recovery_error):
+                    if not _journal_unavailable(recovery_error):
                         raise
                     self._stop.wait(delay)
                     delay = min(10, delay * 2)
@@ -150,6 +154,7 @@ class Execution:
         last_output = ""
         last_result = ""
         native_known = False
+        recorded_effective = session["effective"]
         try:
             with self._lock:
                 current = self._session(sid)
@@ -245,22 +250,25 @@ class Execution:
                         message.get("model") if isinstance(message, dict) else None
                     )
                     if isinstance(model, str) and model:
-                        with self.store.connect() as db:
-                            effective = {**json.loads(session["spec"]), "model": model}
-                            if "effort" in native:
-                                effective["effort"] = native["effort"]
-                            db.execute(
-                                "UPDATE sessions SET effective=? WHERE id=?",
-                                (json.dumps(effective), sid),
-                            )
+                        effective = {**json.loads(session["spec"]), "model": model}
+                        if "effort" in native:
+                            effective["effort"] = native["effort"]
+                        encoded = json.dumps(effective)
+                        if encoded != recorded_effective:
+                            with self.store.connect() as db:
+                                db.execute(
+                                    "UPDATE sessions SET effective=? WHERE id=?", (encoded, sid)
+                                )
+                            recorded_effective = encoded
                 if native_id:
                     if session["native_id"] and native_id != session["native_id"]:
                         raise RuntimeError("Native session identity changed")
                     if not native_known:
-                        with self.store.connect() as db:
-                            db.execute(
-                                "UPDATE sessions SET native_id=? WHERE id=?", (native_id, sid)
-                            )
+                        if native_id != session["native_id"]:
+                            with self.store.connect() as db:
+                                db.execute(
+                                    "UPDATE sessions SET native_id=? WHERE id=?", (native_id, sid)
+                                )
                         native_known = True
                         with self._lock:
                             if self._session(sid)["activity"] == "working":
@@ -378,7 +386,7 @@ class Execution:
                 reason="question" if needs_attention else None,
             )
         except (OSError, RuntimeError, ValueError) as exc:
-            if _journal_storage_error(exc):
+            if _journal_unavailable(exc):
                 raise
             # A launch may have reached the engine before the worker failed.
             with self._lock:
