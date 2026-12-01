@@ -1,9 +1,11 @@
-"""Reclaim clean session checkouts while preserving local work and Git history."""
+"""Reclaim archived checkouts and regenerable caches while preserving local work."""
 
 import os
 import re
+import shutil
 import subprocess
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 
 
@@ -44,41 +46,82 @@ def _raise_walk_error(error):
     raise error
 
 
-def _has_local_files(config, path, status, index):
+def _cache_is_safe(path, root):
+    candidate = path / root
+    if not candidate.is_dir() or any(
+        (path / parent).is_symlink() for parent in (root, *root.parents)
+    ):
+        return False
+    for parent in root.parents:
+        if parent == Path("."):
+            break
+        directory = path / parent
+        if os.path.lexists(directory / ".git") or all(
+            os.path.lexists(directory / marker) for marker in ("HEAD", "objects", "refs")
+        ):
+            return False
+    for directory, directories, files in os.walk(candidate, onerror=_raise_walk_error):
+        names = {name.casefold() for name in (*directories, *files)}
+        if ".git" in names or {"head", "objects", "refs"} <= names:
+            return False
+        if sys.platform != "linux" and os.path.ismount(directory):
+            return False
+    return True
+
+
+def _remove_cache(path, root):
+    # Keep the deletion anchored to real directories even if an ancestor is renamed.
+    with ExitStack() as stack:
+        directory = None
+        for part in (path, *root.parts[:-1]):
+            directory = os.open(
+                part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory
+            )
+            stack.callback(os.close, directory)
+        shutil.rmtree(root.name, dir_fd=directory)
+
+
+def _cleanup_candidates(config, path, status, index):
     caches = set(getattr(config, "archive_cache_dirs", ()))
     cache_roots = set()
+    ignored = set()
+    local = set()
     entries = status.rstrip(b"\0").split(b"\0") if status else ()
     for entry in entries:
-        if not entry.startswith(b"!! "):
-            return True
         relative = Path(os.fsdecode(entry[3:]))
-        candidate = path / relative
-        if relative == Path(".env") and _provisioned_env(config, candidate):
+        if not entry.startswith(b"!! "):
+            local.add(relative)
             continue
-        candidates = list(reversed(relative.parents))
+        if relative == Path(".env") and _provisioned_env(config, path / relative):
+            continue
+        ignored.add(relative)
+        candidates = list(relative.parents)
         if entry.endswith(b"/"):
             candidates.append(relative)
-        root = next((parent for parent in candidates if parent.name in caches), None)
-        if root is None:
-            return True
-        cache_roots.add(root)
-    resolved_path = path.resolve()
-    tracked = [entry[2:] for entry in index if entry]
-    for root in cache_roots:
-        candidate = path / root
-        prefix = os.fsencode(root) + b"/"
-        if (
-            not candidate.is_dir()
-            or candidate.resolve() != resolved_path / root
-            or any(entry.startswith(prefix) for entry in tracked)
-        ):
-            return True
-        for _, directories, files in os.walk(candidate, onerror=_raise_walk_error):
-            if ".git" in directories or ".git" in files:
-                return True
-            if "HEAD" in files and "objects" in directories and "refs" in directories:
-                return True
-    return False
+        cache_roots.update(parent for parent in candidates if parent.name in caches)
+    safe = set()
+    if cache_roots:
+        # The index omits staged deletions. A replacement at such a path can be ignored.
+        committed = _git(path, "ls-tree", "-r", "-z", "--name-only", "HEAD").split(b"\0")
+        indexed = [entry[2:] for entry in index]
+        protected = local | {Path(os.fsdecode(entry)) for entry in committed + indexed if entry}
+        # Compare case-insensitively to account for Git's spelling on macOS volumes.
+        protected = {Path(str(relative).casefold()) for relative in protected}
+        ancestors = {parent for relative in protected for parent in relative.parents}
+        for root in sorted(cache_roots, key=lambda relative: (len(relative.parts), relative)):
+            folded = Path(str(root).casefold())
+            if folded in ancestors or any(
+                parent in protected for parent in (folded, *folded.parents)
+            ):
+                continue
+            if any(parent in safe for parent in root.parents):
+                continue
+            if _cache_is_safe(path, root):
+                safe.add(root)
+    retain = bool(local) or any(
+        not any(parent in safe for parent in (relative, *relative.parents)) for relative in ignored
+    )
+    return retain, safe
 
 
 def reclaim_worktree(config, session):
@@ -129,12 +172,29 @@ def reclaim_worktree(config, session):
             "status",
             "--porcelain=v1",
             "-z",
+            "--no-renames",
             "--ignore-submodules=none",
             "--untracked-files=all",
             "--ignored=matching",
         )
-        if _has_local_files(config, path, status, index):
-            return "Worktree retained because it contains local changes or files."
+        retain, caches = _cleanup_candidates(config, path, status, index)
+        if retain:
+            warning = "Worktree retained because it contains local changes or files."
+            removed = 0
+            failed = False
+            for root in sorted(caches):
+                try:
+                    _remove_cache(expected, root)
+                except OSError:
+                    failed = True
+                else:
+                    removed += 1
+            if removed:
+                noun = "directory" if removed == 1 else "directories"
+                warning += f" Removed {removed} regenerable cache {noun}."
+            if failed:
+                warning += " Some cache directories could not be fully removed."
+            return warning
         head = _git(path, "rev-parse", "--verify", "HEAD").decode().strip()
         _git(repo, "update-ref", f"refs/flotilla/archives/{session['id']}", head)
         _git(repo, "worktree", "remove", str(expected))
