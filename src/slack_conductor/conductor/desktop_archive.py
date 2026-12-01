@@ -32,6 +32,8 @@ def press_archive(workspace):
         Unsupported("Conductor did not show the workspace menu"),
     )
     item = app.find(menu, role="AXMenuItem", title="Archive")
+    if item is None:
+        item = app.find(menu, role="AXMenuItem", title="Archive ⌘⇧A")
     if item is None or not attr(item, "AXEnabled") or app.unattended():
         raise Unsupported("The workspace Archive action is unavailable in Conductor")
     # Keep the element from this menu. A subsequent menu must never supply the action.

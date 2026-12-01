@@ -190,13 +190,14 @@ def test_queue_and_approvals_are_classified_before_composer(
     native.delivery.send.assert_not_called()
 
 
-def test_archive_uses_bound_row_and_its_normal_menu_item(monkeypatch):
+@pytest.mark.parametrize("shortcut", [False, True])
+def test_archive_uses_bound_row_and_its_normal_menu_item(monkeypatch, shortcut):
     from slack_conductor.conductor import desktop_archive
 
     app = Mock()
     app.unattended.return_value = False
     app.window.return_value = "window"
-    app.find.side_effect = [None, "menu", "archive"]
+    app.find.side_effect = [None, "menu", *([None] if shortcut else []), "archive"]
     app.wait.side_effect = lambda predicate, message: predicate()
     urls = {
         "row": "tauri://localhost/project/p/workspace/w",
@@ -216,7 +217,9 @@ def test_archive_uses_bound_row_and_its_normal_menu_item(monkeypatch):
     )
     desktop_archive.press_archive({"project_id": "p", "id": "w"})
     assert [call.args for call in app.press.call_args_list] == [("row", "AXShowMenu"), ("archive",)]
-    app.find.assert_called_with("menu", role="AXMenuItem", title="Archive")
+    app.find.assert_called_with(
+        "menu", role="AXMenuItem", title="Archive ⌘⇧A" if shortcut else "Archive"
+    )
 
     app.reset_mock()
     app.find.side_effect = ["unrelated-menu"]
