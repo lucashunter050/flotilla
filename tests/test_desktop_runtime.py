@@ -149,8 +149,7 @@ def test_desktop_reports_only_working_capabilities(tmp_path):
     assert probe["capabilities"]["queue"] and probe["capabilities"]["steer"]
     assert cfg.model in probe["configuration"]["models"]
     assert not probe["capabilities"]["respond"]
-    with pytest.raises(Unsupported):
-        native.archive("w", "s")
+    assert probe["capabilities"]["close_session"]
 
 
 def test_abandoned_steer_is_terminal_before_any_focus_or_composer_action(tmp_path):
@@ -189,3 +188,74 @@ def test_queue_and_approvals_are_classified_before_composer(
     with pytest.raises(expected, match=message):
         native.send("w", "s", "p", {"send_mode": "queue"}, message_id="m")
     native.delivery.send.assert_not_called()
+
+
+def test_archive_uses_bound_row_and_its_normal_menu_item(monkeypatch):
+    from slack_conductor.conductor import desktop_archive
+
+    app = Mock()
+    app.unattended.return_value = False
+    app.window.return_value = "window"
+    app.find.side_effect = [None, "menu", "archive"]
+    app.wait.side_effect = lambda predicate, message: predicate()
+    urls = {
+        "row": "tauri://localhost/project/p/workspace/w",
+        "other": "tauri://localhost/project/q/workspace/w",
+    }
+
+    def attr(element, key):
+        return urls.get(element) if key == "AXURL" else element == "archive" and key == "AXEnabled"
+
+    monkeypatch.setitem(
+        sys.modules,
+        "slack_conductor.conductor.inspector",
+        SimpleNamespace(Inspector=lambda: app, attr=attr),
+    )
+    monkeypatch.setattr(
+        desktop_archive, "workspace_links", lambda window: [("w", "other"), ("w", "row")]
+    )
+    desktop_archive.press_archive({"project_id": "p", "id": "w"})
+    assert [call.args for call in app.press.call_args_list] == [("row", "AXShowMenu"), ("archive",)]
+    app.find.assert_called_with("menu", role="AXMenuItem", title="Archive")
+
+    app.reset_mock()
+    app.find.side_effect = ["unrelated-menu"]
+    with pytest.raises(Unsupported, match="Dismiss"):
+        desktop_archive.press_archive({"project_id": "p", "id": "w"})
+    app.press.assert_not_called()
+    with pytest.raises(Unsupported, match="sidebar"):
+        desktop_archive.press_archive({"project_id": "p", "id": "unbound"})
+    app.press.assert_not_called()
+
+
+@pytest.mark.parametrize("archived", [True, False])
+def test_close_waits_for_target_state_and_reconciles_replays(tmp_path, monkeypatch, archived):
+    from slack_conductor.conductor import desktop_archive
+
+    native = Desktop(Config(state_dir=tmp_path))
+    native.validate = Mock()
+    native.db.workspace = Mock(
+        side_effect=[
+            {"state": state} for state in ["ready", "archived" if archived else "ready", "archived"]
+        ]
+    )
+    press = Mock()
+    monkeypatch.setattr(desktop_archive, "press_archive", press)
+
+    def wait(predicate, message, timeout):
+        if not predicate():
+            raise message
+
+    monkeypatch.setitem(
+        sys.modules,
+        "slack_conductor.conductor.inspector",
+        SimpleNamespace(Inspector=SimpleNamespace(wait=wait)),
+    )
+    if archived:
+        native.archive("w", "s")
+    else:
+        with pytest.raises(Unsupported, match="unconfirmed"):
+            native.archive("w", "s")
+    native.archive("w", "s")
+    press.assert_called_once()
+    native.validate.assert_called_once_with("w", "s")
