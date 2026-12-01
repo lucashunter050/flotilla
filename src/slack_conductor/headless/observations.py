@@ -135,7 +135,7 @@ def _receipt(turn, *, disk_wait):
     if turn["segment_id"] is not None:
         state = {"steering": "pending"}.get(turn["state"], turn["state"])
     else:
-        state = "launch_unconfirmed" if turn["state"] == "attention" else "queued"
+        state = "launch_unconfirmed" if turn["state"] in {"attention", "cancelled"} else "queued"
     value = {"state": state, "seq": None, "segment_id": None}
     if disk_wait:
         value["wait_reason"] = DISK_WAIT_REASON
