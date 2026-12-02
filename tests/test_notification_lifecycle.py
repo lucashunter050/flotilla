@@ -167,12 +167,17 @@ def test_startup_delivers_pending_dm_without_dispatching_agent_work(bridge_state
 
     slack.call = stop_after_notification
     client = SimpleNamespace(
-        auth_test=lambda: {"team_id": "T1", "user_id": "B", "team": "test"},
+        auth_test=lambda: {
+            "team_id": "T1",
+            "user_id": "B",
+            "team": "test",
+            "url": "https://test.slack.com/",
+        },
         users_info=lambda **_: {"user": {}},
     )
     app = SimpleNamespace(client=client, event=lambda _: lambda f: f)
     monkeypatch.setattr(slack_app, "App", lambda **_: app)
-    monkeypatch.setattr(slack_app, "SlackIO", lambda _: slack)
+    monkeypatch.setattr(slack_app, "SlackIO", lambda _, *, workspace_url: slack)
     monkeypatch.setattr(
         slack_app,
         "Link",

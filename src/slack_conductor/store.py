@@ -150,6 +150,7 @@ class Store:
                     SELECT t.channel, t.thread_ts, t.session_id, t.workspace_id, t.options,
                         first_value(s.prompt) OVER (thread ORDER BY s.id) AS prompt,
                         first_value(s.event_key) OVER (thread ORDER BY s.id) AS event_key,
+                        max(CASE WHEN s.state!='superseded' THEN s.status_ts END) OVER thread AS reply_ts,
                         CASE
                             WHEN s.state IN ('active', 'delivering', 'complete')
                                 AND json_extract(s.tracking, '$.phase')='attention' THEN 'attention'
@@ -177,7 +178,7 @@ class Store:
                         AND s.prompt!=''
                     WINDOW thread AS (PARTITION BY t.channel, t.thread_ts)
                 )
-                SELECT channel, thread_ts, session_id, workspace_id, options, prompt, event_key, status, updated_at
+                SELECT channel, thread_ts, session_id, workspace_id, options, prompt, event_key, reply_ts, status, updated_at
                 FROM ranked WHERE rank=1 ORDER BY updated_at DESC, thread_ts DESC, channel
                 """,
                 (team_id, owner_id, client_id),
@@ -187,12 +188,9 @@ class Store:
                 session = dict(row)
                 options = json.loads(session.pop("options"))
                 prompt = session["prompt"] or ""
-                permalink = ""
                 if prompt.startswith("[slack] channel="):
-                    header = prompt.partition("\n")[0]
-                    permalink = header.partition(" permalink=")[2].partition(" ")[0]
                     prompt = prompt.partition("\n\n")[2]
-                session.update(prompt=prompt, permalink=permalink, model=options.get("model") or "")
+                session.update(prompt=prompt, model=options.get("model") or "")
                 sessions.append(session)
             return sessions
 

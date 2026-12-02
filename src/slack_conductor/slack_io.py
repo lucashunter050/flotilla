@@ -10,15 +10,16 @@ log = logging.getLogger(__name__)
 
 
 class SlackIO:
-    def __init__(self, client):
+    def __init__(self, client, *, workspace_url=""):
         self.client = client
+        self.workspace_url = workspace_url.rstrip("/")
 
-    def call(self, method, **kwargs):
+    def call(self, method, *, retry_rate_limit=True, **kwargs):
         for attempt in range(5):
             try:
                 return getattr(self.client, method)(**kwargs)
             except SlackApiError as exc:
-                if exc.response.status_code != 429 or attempt == 4:
+                if not retry_rate_limit or exc.response.status_code != 429 or attempt == 4:
                     raise
                 time.sleep(max(1, int(exc.response.headers.get("Retry-After", "1"))))
 

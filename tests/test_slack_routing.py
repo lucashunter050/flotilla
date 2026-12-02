@@ -51,6 +51,7 @@ def setup(path):
     legacy.for_client = endpoints.__getitem__
     store = Store(path / "bridge.sqlite")
     slack = Slack()
+    slack.workspace_url = "https://workspace.slack.com"
     slack.call = lambda *args, **kwargs: {"permalink": "https://slack.test/message"}
     bridge = Bridge(config, store, legacy, slack, "B", "U1", "T1", routed=True)
     return bridge, endpoints
@@ -418,7 +419,10 @@ def test_dm_sessions_lists_owned_current_sessions_across_profiles(tmp_path, monk
     def permalink(channel, ts):
         return f"https://workspace.slack.com/archives/{channel}/p{ts.replace('.', '')}"
 
-    def slack_call(method, *, channel, message_ts):
+    def slack_call(method, *, channel, message_ts=None, **kwargs):
+        if method == "conversations_replies":
+            assert kwargs["limit"] == 1
+            return {"messages": [{"ts": kwargs["ts"], "latest_reply": "9.000009"}]}
         assert method == "chat_getPermalink"
         return {"permalink": permalink(channel, message_ts)}
 
@@ -473,8 +477,8 @@ def test_dm_sessions_lists_owned_current_sessions_across_profiles(tmp_path, monk
 
     ((destination, thread, text, _),) = bridge.slack.posts
     assert (destination, thread) == ("U1", None)
-    assert text.count(permalink("C1", "2.000001")) == 1
-    assert text.count(permalink("C1", "1.000001")) == 1
+    for parent in ("2.000001", "1.000001"):
+        assert text.count(permalink("C1", "9.000009") + f"?thread_ts={parent}&cid=C1") == 1
     assert bridge.config.model in text and bridge.config.models["opus"] in text
     assert "daytona" in text and "mac" in text
     assert "First current prompt &amp; &lt;unsafe&gt;" in text
@@ -493,6 +497,34 @@ def test_dm_sessions_lists_owned_current_sessions_across_profiles(tmp_path, monk
         assert hidden not in text
     assert bridge.store.route("T1", "D1", "5.000001") is None
     assert all(client.store.next_event() is None for client in router.bridges.values())
+
+
+def test_sessions_uses_last_recorded_reply_when_slack_rate_limits_the_listing(tmp_path):
+    bridge, _ = setup(tmp_path)
+    router = Routing(bridge)
+    for channel in ("C1", "C2"):
+        parent = "1.000001"
+        bridge.store.execute(
+            "INSERT INTO slack_routes VALUES (?,?,?,?,?)",
+            ("T1", channel, parent, "U1", router.legacy_id),
+        )
+        bridge.store.bind(channel, parent, {"id": "w", "active_session_id": "s"}, {})
+        status = bridge.store.add_status(f"T1:{channel}:{parent}", channel, parent, "First", {})
+        bridge.store.update(status, workspace_id="w", session_id="s", status_ts="2.000002")
+
+    calls = []
+
+    def limited(method, **kwargs):
+        assert method == "conversations_replies" and not kwargs["retry_rate_limit"]
+        calls.append(method)
+        raise SlackApiError("rate limited", SimpleNamespace(status_code=429))
+
+    bridge.slack.call = limited
+    router.receive(event("U1", "3.000001", "sessions", direct=True))
+    assert len(calls) == 1
+    text = bridge.slack.posts[-1][2]
+    for channel in ("C1", "C2"):
+        assert f"/archives/{channel}/p2000002?thread_ts=1.000001&cid={channel}" in text
 
 
 def test_dm_sessions_empty_inbox_does_not_create_a_route(tmp_path):
@@ -610,7 +642,7 @@ def test_dm_sessions_paginates_without_dropping_threads(tmp_path):
         ts, session = f"1.{index:06}", f"s-{index}"
         channel = f"C{index}"
         url = f"https://workspace.slack.com/archives/{channel}/p{ts.replace('.', '')}"
-        thread_urls.append(url)
+        thread_urls.append(f"{url}?thread_ts={ts}&cid={channel}")
         bridge.store.execute(
             "INSERT INTO slack_routes VALUES (?,?,?,?,?)",
             ("T1", channel, ts, "U1", router.legacy_id),
@@ -623,11 +655,9 @@ def test_dm_sessions_paginates_without_dropping_threads(tmp_path):
             status_id, workspace_id="w", session_id=session, state="waiting", latest="queued"
         )
 
-    def slack_call(method, *, channel, message_ts):
-        assert method == "chat_getPermalink"
-        return {
-            "permalink": f"https://workspace.slack.com/archives/{channel}/p{message_ts.replace('.', '')}"
-        }
+    def slack_call(method, *, channel, ts, limit, retry_rate_limit):
+        assert method == "conversations_replies"
+        return {"messages": [{"ts": ts}]}
 
     bridge.slack.call = slack_call
     assert not router.receive(event("U1", "2.000001", "sessions", direct=True))
