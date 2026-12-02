@@ -59,7 +59,12 @@ class SlackIO:
         try:
             return self.call(method, **kwargs)
         except SlackApiError as exc:
-            if exc.response.get("error") != "invalid_blocks":
+            error = exc.response.get("error")
+            if error == "msg_too_long" and kwargs.get("blocks") and kwargs.get("text"):
+                # Slack can build the screen-reader fallback from the full block content.
+                del kwargs["text"]
+                return self.call(method, **kwargs)
+            if error != "invalid_blocks":
                 raise
             # Markdown expands server-side and can exceed Slack's 50-block limit.
             # The rejected write had no effect; deliver all text and clear stale blocks.

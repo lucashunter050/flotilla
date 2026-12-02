@@ -85,7 +85,7 @@ def test_long_code_continuations_keep_language_and_literal_contents():
 
 
 @pytest.mark.parametrize("method", ["chat_postMessage", "chat_update"])
-@pytest.mark.parametrize("error", ["invalid_blocks", "channel_not_found"])
+@pytest.mark.parametrize("error", ["invalid_blocks", "msg_too_long", "channel_not_found"])
 def test_rejected_markdown_falls_back_without_retrying_other_errors(method, error):
     calls = []
 
@@ -112,15 +112,19 @@ def test_rejected_markdown_falls_back_without_retrying_other_errors(method, erro
             return slack.post("C", "1", text, "key")
         return slack.edit({"channel": "C", "status_ts": "2"}, text)
 
-    if error != "invalid_blocks":
+    if error == "channel_not_found":
         with pytest.raises(SlackApiError):
             deliver()
         assert len(calls) == 1
-    else:
-        deliver()
-        assert len(calls) == 2
+        return
+
+    deliver()
+    assert len(calls) == 2
+    if error == "invalid_blocks":
         assert calls[1] == calls[0] | {"blocks": []}
         assert calls[1]["text"] == text
+    else:
+        assert calls[1] == {key: value for key, value in calls[0].items() if key != "text"}
 
 
 def test_steering_moves_content_below_followup_and_preserves_jobs_across_crash(bridge_state):
