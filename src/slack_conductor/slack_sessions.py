@@ -3,7 +3,7 @@
 import html
 import re
 
-from slack_sdk.errors import SlackClientError
+from slack_sdk.errors import SlackApiError, SlackClientError
 
 
 def session_rows(bridge, bindings):
@@ -56,7 +56,7 @@ def session_rows(bridge, bindings):
 
 def session_listing(router, user):
     entries = []
-    workspace_url = None
+    read_replies = True
     for client_id, profile, _ in router.user_profiles(user):
         bridge = router.to_bridge(client_id)
         bindings = router.store.list_sessions(router.team_id, user, client_id, bridge.store)
@@ -64,23 +64,28 @@ def session_listing(router, user):
             continue
         for row in session_rows(bridge, bindings):
             channel, ts = row["channel"], row["thread_ts"]
-            if workspace_url is None:
-                link = row["permalink"]
-                if not link:
-                    try:
-                        link = router.slack.call(
-                            "chat_getPermalink", channel=channel, message_ts=ts
-                        )["permalink"]
-                    except (OSError, SlackClientError):
-                        link = ""
-                match = re.match(r"^(https://[\w.-]+\.slack(?:-gov)?\.com)/archives/", link)
-                workspace_url = match[1] if match else ""
-            if workspace_url:
-                url = f"{workspace_url}/archives/{channel}/p{ts.replace('.', '')}"
-            else:
-                url = (
-                    f"https://app.slack.com/client/{router.team_id}/{channel}/thread/{channel}-{ts}"
-                )
+            reply_ts = row["reply_ts"] or ts
+            if read_replies:
+                try:
+                    # Slack includes latest_reply on the parent, even for paginated threads.
+                    page = router.slack.call(
+                        "conversations_replies",
+                        channel=channel,
+                        ts=ts,
+                        limit=1,
+                        retry_rate_limit=False,
+                    )
+                    if messages := page.get("messages"):
+                        reply_ts = messages[0].get("latest_reply") or ts
+                except SlackApiError as exc:
+                    if exc.response.status_code == 429:
+                        read_replies = False
+                except (OSError, SlackClientError):
+                    pass
+            url = (
+                f"{router.slack.workspace_url}/archives/{channel}/p{reply_ts.replace('.', '')}"
+                f"?thread_ts={ts}&cid={channel}"
+            )
             preview = " ".join(row["prompt"].split())
             if len(preview) > 240:
                 preview = preview[:239].rstrip() + "…"

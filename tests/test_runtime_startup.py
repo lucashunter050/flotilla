@@ -46,7 +46,12 @@ def service(tmp_path, monkeypatch, attempt, stop):
     client = SimpleNamespace(
         current_session=None,
         on_error_listeners=[],
-        auth_test=lambda: {"team_id": "T", "user_id": "B", "team": "test"},
+        auth_test=lambda: {
+            "team_id": "T",
+            "user_id": "B",
+            "team": "test",
+            "url": "https://test.slack.com/",
+        },
         users_info=lambda **_: {"user": {}},
     )
     monkeypatch.setattr(

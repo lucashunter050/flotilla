@@ -555,7 +555,7 @@ def run(config, store, conductor, creds, stop):
         config,
         store,
         conductor,
-        SlackIO(app.client),
+        SlackIO(app.client, workspace_url=auth["url"]),
         auth["user_id"],
         creds["OWNER_SLACK_USER_ID"],
         creds["SLACK_TEAM_ID"],
