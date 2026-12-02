@@ -51,11 +51,56 @@ def addressed(event, bot_id):
     ) or f"<@{bot_id}>" in event.get("text", "")
 
 
+def observe_session_reply(body, team_id, session_links):
+    if body.get("team_id") != team_id:
+        return
+    event = body.get("event", {})
+    channel = event.get("channel")
+    if not channel or event.get("type") not in {"message", "app_mention"}:
+        return
+
+    subtype = event.get("subtype")
+    if subtype == "message_deleted":
+        deleted_ts = event.get("deleted_ts")
+        if deleted_ts:
+            previous = event.get("previous_message") or {}
+            session_links.observe(channel, previous.get("thread_ts"), deleted_ts, deleted=True)
+        return
+    if subtype == "message_changed":
+        # Slack timestamps edits separately from the original reply.
+        message = event.get("message") or {}
+        thread_ts = message.get("thread_ts") or (event.get("previous_message") or {}).get(
+            "thread_ts"
+        )
+    elif not event.get("hidden") and subtype in {
+        None,
+        "bot_message",
+        "file_share",
+        "me_message",
+        "thread_broadcast",
+    }:
+        message = event
+        thread_ts = message.get("thread_ts")
+    else:
+        return
+
+    reply_ts = message.get("ts")
+    if thread_ts and reply_ts and thread_ts != reply_ts:
+        session_links.observe(channel, thread_ts, reply_ts)
+
+
 class SocketModeHandler(BoltSocketModeHandler):
+    observe_event = None
+
     def handle(self, client, req):
         # Record arrival before Bolt authorization/matching can discard an event.
         if req.type == "events_api":
             audit(req.payload, "received", "socket")
+            if self.observe_event is not None:
+                try:
+                    self.observe_event(req.payload)
+                except Exception:
+                    log.exception("Could not observe Slack reply for sessions listing")
         super().handle(client, req)
 
 
@@ -434,6 +479,7 @@ class Link:
         self.down_since = None
         self.escalated = False
         self.refresh_requested = threading.Event()
+        self.observe_event = None
 
     def refresh(self):
         # Called by the history worker; only the service loop replaces sockets.
@@ -441,6 +487,7 @@ class Link:
 
     def open(self):
         self.handler = SocketModeHandler(self.app, self.token)
+        self.handler.observe_event = self.observe_event
         self.health = ConnectionHealth(self.handler.client, self.stop)
         self.health.start()
         self.handler.connect()
@@ -611,14 +658,34 @@ def run(config, store, conductor, creds, stop):
         resources.callback(stop_workers)
         if multi_profile:
             from .slack_routing import Routing
+            from .slack_sessions import run_link_updates
 
             router = Routing(bridge, on_bridge=add_worker)
             router.restore()
+            # Bolt suppresses this app's own messages before it invokes listeners.
+            link.observe_event = lambda body: observe_session_reply(
+                body, router.team_id, router.session_links
+            )
+            link_updates = threading.Thread(
+                name="slack-session-links",
+                target=run_link_updates,
+                args=(router, stop),
+                daemon=True,
+            )
+            link_updates.start()
+
+            def stop_link_updates():
+                stop.set()
+                link_updates.join(timeout=0.25)
+
+            resources.callback(stop_link_updates)
         add_worker(bridge)
         announced = False
         while True:
             online = link.connected()
             if online:
+                if multi_profile and not connected.is_set():
+                    router.session_links.reconcile()
                 connected.set()
             else:
                 connected.clear()

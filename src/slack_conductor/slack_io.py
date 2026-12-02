@@ -35,6 +35,16 @@ class SlackIO:
             unfurl_media=False,
         )["ts"]
 
+    def edit_listing(self, channel, ts, text):
+        self._message(
+            "chat_update",
+            channel=channel,
+            ts=ts,
+            text=text,
+            blocks=blocks(text, status_header=False),
+            retry_rate_limit=False,
+        )
+
     def edit(self, status, text, *, images=None, file_ids=None):
         self._message(
             "chat_update",

@@ -1,6 +1,7 @@
 """Render owned Slack thread bindings against each client's current session inventory."""
 
 import html
+import logging
 import re
 
 from slack_sdk.errors import SlackApiError, SlackClientError
@@ -54,6 +55,105 @@ def session_rows(bridge, bindings):
         yield row | {"model": model or "profile default", "status": status}
 
 
+def thread_url(workspace_url, channel, root, anchor):
+    return f"{workspace_url}/archives/{channel}/p{anchor.replace('.', '')}?thread_ts={root}&cid={channel}"
+
+
+def latest_reply(slack, channel, root):
+    page = slack.call(
+        "conversations_replies", channel=channel, ts=root, limit=1, retry_rate_limit=False
+    )
+    for message in page.get("messages", ()):
+        if message.get("ts") == root:
+            return message.get("latest_reply") or root
+    return None
+
+
+# Prompt previews are escaped, single-line text. Only generated row headers own links.
+ROW_LINK = re.compile(
+    r"(?m)^\*\*[^\n*]+\*\* · `[^`\n]+` · [^\n]+? · \[Open thread\]\("
+    r"(?P<workspace>https://[^/\s)]+)/archives/(?P<channel>[A-Z0-9]+)/p(?P<anchor>\d{7,})"
+    r"\?thread_ts=(?P<root>\d+\.\d{6})&cid=(?P=channel)\)$"
+)
+
+
+def listing_targets(text, workspace_url):
+    targets = {}
+    for match in ROW_LINK.finditer(text):
+        if match["workspace"] == workspace_url:
+            anchor = match["anchor"]
+            targets[match["channel"], match["root"]] = f"{anchor[:-6]}.{anchor[-6:]}"
+    return targets
+
+
+def refresh_listing(router, pending):
+    if pending.needs_resolution:
+
+        def lookup(source, root):
+            try:
+                return latest_reply(router.slack, source, root)
+            except SlackApiError as exc:
+                if exc.response.get("error") not in {
+                    "thread_not_found",
+                    "message_not_found",
+                    "channel_not_found",
+                    "not_in_channel",
+                }:
+                    raise
+                return None
+
+        for key in sorted(pending.needs_resolution):
+            router.session_links.resolve_thread(key, lookup)
+        # Re-read the durable targets before editing. A Slack event may have raced the lookup.
+        return
+
+    targets = pending.targets
+
+    def update(match):
+        anchor = targets.get((match["channel"], match["root"]))
+        if not anchor or match["workspace"] != router.slack.workspace_url:
+            return match[0]
+        start, end = match.span("anchor")
+        return (
+            match.string[match.start() : start]
+            + anchor.replace(".", "")
+            + match.string[end : match.end()]
+        )
+
+    text = ROW_LINK.sub(update, pending.text)
+    if text != pending.text:
+        try:
+            router.slack.edit_listing(pending.channel, pending.ts, text)
+        except SlackApiError as exc:
+            if exc.response.get("error") not in {
+                "message_not_found",
+                "channel_not_found",
+                "cant_update_message",
+            }:
+                raise
+            router.session_links.forget(pending.channel, pending.ts)
+            return
+    router.session_links.acknowledge(pending, text, targets)
+
+
+def run_link_updates(router, stop):
+    log = logging.getLogger(__name__)
+    while not stop.is_set():
+        delay = 1
+        pending = None
+        try:
+            pending = router.session_links.next_pending()
+            if pending:
+                refresh_listing(router, pending)
+        except Exception as exc:  # noqa: BLE001 - keep independent listings moving after failures
+            log.warning("Session listing refresh failed (%s)", type(exc).__name__)
+            if isinstance(exc, SlackApiError) and exc.response.status_code == 429:
+                delay = max(1, int(exc.response.headers.get("Retry-After", 60)))
+            if pending:
+                router.session_links.retry(pending, max(15, delay))
+        stop.wait(delay)
+
+
 def session_listing(router, user):
     entries = []
     read_replies = True
@@ -67,25 +167,13 @@ def session_listing(router, user):
             reply_ts = row["reply_ts"] or ts
             if read_replies:
                 try:
-                    # Slack includes latest_reply on the parent, even for paginated threads.
-                    page = router.slack.call(
-                        "conversations_replies",
-                        channel=channel,
-                        ts=ts,
-                        limit=1,
-                        retry_rate_limit=False,
-                    )
-                    if messages := page.get("messages"):
-                        reply_ts = messages[0].get("latest_reply") or ts
+                    reply_ts = latest_reply(router.slack, channel, ts) or reply_ts
                 except SlackApiError as exc:
                     if exc.response.status_code == 429:
                         read_replies = False
                 except (OSError, SlackClientError):
                     pass
-            url = (
-                f"{router.slack.workspace_url}/archives/{channel}/p{reply_ts.replace('.', '')}"
-                f"?thread_ts={ts}&cid={channel}"
-            )
+            url = thread_url(router.slack.workspace_url, channel, ts, reply_ts)
             preview = " ".join(row["prompt"].split())
             if len(preview) > 240:
                 preview = preview[:239].rstrip() + "…"

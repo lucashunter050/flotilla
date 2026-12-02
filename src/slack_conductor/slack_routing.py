@@ -9,8 +9,9 @@ from .intake import audit
 from .markdown import markdown_chunks
 from .pairing import PAIR_CODE, PROFILE_NAME
 from .protocol import parse, profile_selector
+from .session_links import SessionLinks
 from .slack_app import Bridge, addressed, rejection
-from .slack_sessions import session_listing
+from .slack_sessions import listing_targets, session_listing
 from .store import Store
 
 CONNECT_GUIDE = (
@@ -86,6 +87,7 @@ class Routing:
         self.bridges = {self.legacy_id: bridge}
         self.on_bridge = on_bridge
         self.lock = threading.Lock()
+        self.session_links = SessionLinks(bridge.config.state_dir / "session-links.sqlite")
         self.store.migrate_legacy_routes(self.team_id, self.owner_id, self.legacy_id)
 
     def to_bridge(self, client_id):
@@ -116,7 +118,7 @@ class Routing:
             self.to_bridge(profile.id)
 
     def private(self, user, text, key):
-        self.slack.post(user, None, text, f"private:{key}", status_header=False)
+        return self.slack.post(user, None, text, f"private:{key}", status_header=False)
 
     def resolve(self, user, name):
         if user == self.owner_id:
@@ -249,7 +251,12 @@ class Routing:
                 result = str(exc)
             if command == "sessions":
                 for index, page in enumerate(markdown_chunks(result, limit=3500)):
-                    self.private(user, page, f"{key}:{index}")
+                    posted = self.private(user, page, f"{key}:{index}")
+                    targets = listing_targets(page, self.slack.workspace_url)
+                    if targets:
+                        self.session_links.remember(channel, posted, page, targets)
+                        # Replies can arrive between reading the listing and indexing its post.
+                        self.session_links.reconcile(channel, posted)
             else:
                 self.private(user, result, key)
             audit(body, "profile_command", source)
