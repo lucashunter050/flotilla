@@ -93,6 +93,11 @@ class Execution:
                 ).rowcount
                 if not claimed:
                     return True
+                # Each turn owns a fresh engine process. A cancelled or crashed
+                # predecessor can leave job rows behind when its cleanup is cut short.
+                db.execute(
+                    "UPDATE jobs SET state='finished' WHERE session_id=? AND state='active'", (sid,)
+                )
                 db.execute("UPDATE sessions SET activity='working' WHERE id=?", (sid,))
             worker = threading.Thread(target=self._run_turn, args=(turn,), daemon=True)
             self._workers[sid] = worker

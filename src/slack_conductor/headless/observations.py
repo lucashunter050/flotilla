@@ -19,6 +19,8 @@ def observe(runtime, session_id, after=0, prompt=None, segment_id=None, view="al
         runtime.events.page(session_id, after, limit=limit) if view in {"all", "events"} else None
     )
     with runtime.store.connect() as db:
+        # Read the process, turn and job states from the same journal snapshot.
+        db.execute("BEGIN")
         active = db.execute(
             "SELECT id FROM turns WHERE session_id=? AND state IN ('launching','running')",
             (session_id,),
@@ -48,13 +50,20 @@ def observe(runtime, session_id, after=0, prompt=None, segment_id=None, view="al
             "SELECT 1 FROM turns WHERE session_id=? AND pickup_seq>? AND coalesce(segment_id,id)!=? LIMIT 1",
             (session_id, after, segment_id),
         ).fetchone()
-        pending_jobs = [
-            item["id"]
-            for item in db.execute(
-                "SELECT id FROM jobs WHERE session_id=? AND state='active' ORDER BY id",
-                (session_id,),
-            )
-        ]
+        terminal = latest is not None and latest["state"] in {"done", "failed"}
+        # A terminal turn has already torn down its engine. Older workers may
+        # still have rows from a previous process in this session's job journal.
+        pending_jobs = (
+            []
+            if terminal and not active
+            else [
+                item["id"]
+                for item in db.execute(
+                    "SELECT id FROM jobs WHERE session_id=? AND state='active' ORDER BY id",
+                    (session_id,),
+                )
+            ]
+        )
         storage_loss = None
         if row["activity"] == "attention" and row["attention_reason"] == "storage":
             storage_loss = db.execute(
@@ -70,7 +79,7 @@ def observe(runtime, session_id, after=0, prompt=None, segment_id=None, view="al
         and not attention
         and not active
         and not pending_jobs
-        and (latest is None or latest["state"] in {"done", "failed"}),
+        and (latest is None or terminal),
         "result_candidate": bool(latest and latest["result_seq"] is not None),
         "pending_jobs": pending_jobs,
         "awaiting_callback": bool(pending_jobs),

@@ -889,9 +889,23 @@ def test_interrupt_cancels_queue_and_new_submit_resumes(tmp_path, monkeypatch):
         "segment_id": None,
     }
     assert len(calls.read_text().splitlines()) == 1
+    # Simulate the old engine dying before it could retire its job rows.
+    with runtime.store.connect() as db:
+        db.execute("INSERT INTO jobs VALUES (?,'orphan','active')", (sid,))
     runtime.submit("fresh", sid, "m3", "r3", "fresh", {"send_mode": "queue"})
     _wait(lambda: len(calls.read_text().splitlines()) == 2)
     _wait(lambda: runtime.observe(sid, view="snapshot")["rest"]["confirmed"])
+    with runtime.store.connect() as db:
+        assert (
+            db.execute(
+                "SELECT state FROM jobs WHERE session_id=? AND id='orphan'", (sid,)
+            ).fetchone()[0]
+            == "finished"
+        )
+        # Existing idle installations should recover without needing another prompt.
+        db.execute("UPDATE jobs SET state='active' WHERE session_id=? AND id='orphan'", (sid,))
+    rest = runtime.observe(sid, view="snapshot")["rest"]
+    assert rest["confirmed"] and not rest["pending_jobs"]
     runtime.shutdown()
 
 
