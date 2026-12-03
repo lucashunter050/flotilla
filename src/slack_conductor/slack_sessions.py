@@ -7,12 +7,7 @@ import re
 from slack_sdk.errors import SlackApiError, SlackClientError
 
 
-def session_rows(bridge, bindings):
-    inventory = (
-        bridge.conductor.session_inventory()
-        if hasattr(bridge.conductor, "session_inventory")
-        else None
-    )
+def session_rows(bridge, bindings, inventory):
     live = (
         {}
         if inventory is None
@@ -22,6 +17,8 @@ def session_rows(bridge, bindings):
         model = row["model"]
         status = row["status"]
         if inventory is None:
+            if not row["unfinished"]:
+                continue
             status = f"offline · last known {status}"
         else:
             item = live.get((row["session_id"], row["workspace_id"]))
@@ -156,13 +153,17 @@ def run_link_updates(router, stop):
 
 def session_listing(router, user):
     entries = []
+    unavailable = []
     read_replies = True
     for client_id, profile, _ in router.user_profiles(user):
         bridge = router.to_bridge(client_id)
         bindings = router.store.list_sessions(router.team_id, user, client_id, bridge.store)
         if not bindings:
             continue
-        for row in session_rows(bridge, bindings):
+        inventory = getattr(bridge.conductor, "session_inventory", lambda: None)()
+        if inventory is None:
+            unavailable.append(profile)
+        for row in session_rows(bridge, bindings, inventory):
             channel, ts = row["channel"], row["thread_ts"]
             reply_ts = row["reply_ts"] or ts
             if read_replies:
@@ -183,7 +184,11 @@ def session_listing(router, user):
             entries.append(
                 (row["updated_at"], f"{line}\n{preview or 'Opening message unavailable.'}")
             )
-    return (
-        "\n\n".join(entry for _, entry in sorted(entries, reverse=True))
-        or "You have no active Slack sessions."
-    )
+    paragraphs = [entry for _, entry in sorted(entries, reverse=True)]
+    if unavailable:
+        profiles = ", ".join(f"`{profile}`" for profile in unavailable)
+        paragraphs.append(
+            f"Couldn’t verify open sessions on {profiles}. "
+            "Only unfinished Slack work is shown for unavailable profiles."
+        )
+    return "\n\n".join(paragraphs) or "You have no active Slack sessions."
