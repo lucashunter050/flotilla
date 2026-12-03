@@ -259,6 +259,9 @@ class ConductorRuntime:
         self.receipts.finish(command_id, {"value": value})
         return value
 
+    def _receipt_wait_reason(self, wid, sid, prompt):
+        return None
+
     def observe(self, session_id, after=0, prompt=None, segment_id=None, view="all", limit=200):
         wid = self._workspace(session_id)
         if not isinstance(after, int) or after < 0:
@@ -299,6 +302,10 @@ class ConductorRuntime:
                 "segment_id": picked["turn_id"] if picked else None,
             }
         )
+        if receipt and receipt["state"] == "received":
+            wait_reason = self._receipt_wait_reason(wid, session_id, prompt)
+            if wait_reason:
+                receipt["wait_reason"] = wait_reason
         return {
             "version": RUNTIME_VERSION,
             "session_id": session_id,

@@ -8,10 +8,11 @@ import os
 import re
 import sqlite3
 import time
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+from ..runtime import CONDUCTOR_CHAT_SELECTION
 from .db import ConductorDB
 from .journal import Unconfirmed
 
@@ -37,6 +38,11 @@ class AccessibilityWaiting(AccessibilityRejected):
         super().__init__("Waiting for Conductor to finish background work or resume the turn")
 
 
+class AccessibilityChatSelection(AccessibilityRejected):
+    def __init__(self):
+        super().__init__("Select the original Conductor chat to finish sending")
+
+
 class AccessibilitySteerExpired(AccessibilityRejected):
     def __init__(self):
         super().__init__(
@@ -54,15 +60,27 @@ def reveal_url(wid, sid):
 
 
 def _exact_target(url, project_id, wid, sid):
+    return chat_target(url) == (project_id, wid, sid)
+
+
+def chat_target(url):
     parsed = urlsplit(url)
+    parts = parsed.path.split("/")
     query = parse_qs(parsed.query, keep_blank_values=True)
-    return (
-        parsed.scheme == "tauri"
-        and parsed.netloc == "localhost"
-        and parsed.path == f"/project/{project_id}/workspace/{wid}"
+    sessions = query.get("sessionId", [])
+    if (
+        (parsed.scheme, parsed.netloc) == ("tauri", "localhost")
+        and len(parts) == 5
+        and parts[1] == "project"
+        and parts[3] == "workspace"
+        and parts[2]
+        and parts[4]
         and query.get("activeTabType") == ["session"]
-        and query.get("sessionId") == [sid]
-    )
+        and len(sessions) == 1
+        and sessions[0]
+    ):
+        return parts[2], parts[4], sessions[0]
+    return None
 
 
 @contextmanager
@@ -135,10 +153,10 @@ class _Composer:
             raise AccessibilityRejected("The Mac desktop is unavailable")
         self.app.connect()
         self.app.expose_renderer("Conductor chat Accessibility is unavailable")
-        if self._area(project_id, wid, sid) is None:
+        if self._area(project_id, wid, sid, detect_other_chat=True) is None:
             raise AccessibilityRejected("Select the requested Conductor chat before sending")
 
-    def _area(self, project_id, wid, sid):
+    def _area(self, project_id, wid, sid, *, detect_other_chat=False):
         # AX actions target these specific controls. Another foreground app can
         # keep keyboard focus while we verify Conductor's own selected window.
         if self.app.unattended():
@@ -153,7 +171,11 @@ class _Composer:
         if raw is None:
             return None
         url = raw.absoluteString() if hasattr(raw, "absoluteString") else str(raw)
-        return candidate if _exact_target(url, project_id, wid, sid) else None
+        if _exact_target(url, project_id, wid, sid):
+            return candidate
+        if detect_other_chat and chat_target(url) is not None:
+            raise AccessibilityChatSelection()
+        return None
 
     def view(self, project_id, wid, sid, *, busy=False):
         editor, button, draft, attachments = self._inspect(project_id, wid, sid, busy=busy)
@@ -351,11 +373,12 @@ class _Composer:
 class AccessibilityDelivery:
     """Journal one possible AXPress per message ID, then reconcile through SQLite."""
 
-    def __init__(self, config, ax=None, *, receipt_timeout=8):
+    def __init__(self, config, ax=None, *, receipt_timeout=8, reselect=None):
         self.config = config
         self.db = ConductorDB(config.conductor_db)
         self.ax = ax
         self.receipt_timeout = receipt_timeout
+        self.reselect = reselect
         config.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.path = config.state_dir / "accessibility-delivery.sqlite"
         self.lock_path = config.state_dir / "accessibility-delivery.lock"
@@ -384,6 +407,10 @@ class AccessibilityDelivery:
                 )
             if "expected_turn_id" not in columns:
                 conn.execute("ALTER TABLE attempts ADD COLUMN expected_turn_id TEXT")
+            if "reselection" not in columns:
+                conn.execute(
+                    "ALTER TABLE attempts ADD COLUMN reselection TEXT NOT NULL DEFAULT 'available'"
+                )
 
     def _connect(self):
         conn = sqlite3.connect(self.path)
@@ -412,6 +439,23 @@ class AccessibilityDelivery:
             "native_message_id": attempt["native_message_id"],
             "turn_id": attempt["turn_id"],
         }
+
+    def wait_reason(self, wid, sid, prompt):
+        digest = hashlib.sha256(prompt.encode()).hexdigest()
+        with closing(self._connect()) as conn:
+            waiting = conn.execute(
+                "SELECT 1 FROM attempts WHERE workspace_id=? AND session_id=? AND prompt_digest=? "
+                "AND phase='staging' AND native_message_id IS NULL AND reselection='manual'",
+                (wid, sid, digest),
+            ).fetchone()
+        return CONDUCTOR_CHAT_SELECTION if waiting else None
+
+    def _set_reselection(self, message_id, state):
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                "UPDATE attempts SET reselection=? WHERE message_id=?",
+                (state, message_id),
+            )
 
     def _target(self, wid, sid, *, turn_id=None):
         workspace = self.db.workspace(wid)
@@ -593,13 +637,37 @@ class AccessibilityDelivery:
                 return None
             return self._attempt_receipt(attempt, prompt)
 
+    def _open_composer(self, stack, ax, target, attempt):
+        try:
+            ax.open(*target)
+        except AccessibilityChatSelection:
+            if attempt is None or self.reselect is None:
+                raise
+            message_id = attempt["message_id"]
+            if attempt["reselection"] != "available":
+                self._set_reselection(message_id, "manual")
+                raise
+            # Commit the one navigation before opening a URL, even if the app
+            # crashes or the human switches chats again while it loads.
+            self._set_reselection(message_id, "attempted")
+            try:
+                stack.enter_context(self.reselect(*target[1:], message_id))
+                ax.open(*target)
+            except AccessibilityChatSelection:
+                self._set_reselection(message_id, "manual")
+                raise
+            return True
+        if attempt is not None and attempt["reselection"] == "manual":
+            self._set_reselection(attempt["message_id"], "attempted")
+        return False
+
     def send(self, wid, sid, prompt, *, message_id, steer_turn=None):
         if not message_id or not prompt.strip():
             raise ValueError("Accessibility delivery requires a message ID and nonempty prompt")
         if prompt != prompt.strip():
             raise AccessibilityRejected("Conductor strips outer whitespace from composer messages")
         digest = hashlib.sha256(prompt.encode()).hexdigest()
-        with self._locked():
+        with self._locked(), ExitStack() as stack:
             attempt = self._matching_attempt(wid, sid, message_id, digest)
             turn_id = steer_turn
             if attempt is not None:
@@ -619,7 +687,11 @@ class AccessibilityDelivery:
                     raise AccessibilityUnconfirmed("Resolve the previous Accessibility send first")
             target = self._target(wid, sid, turn_id=turn_id)
             ax = self.ax or _Composer()
-            ax.open(*target)
+            if self._open_composer(stack, ax, target, attempt):
+                receipt = self._attempt_receipt(attempt, prompt)
+                if receipt:
+                    return receipt
+                self._target(wid, sid, turn_id=turn_id)
 
             def confirm():
                 return ax.view(*target, busy=True) if turn_id else ax.view(*target)
