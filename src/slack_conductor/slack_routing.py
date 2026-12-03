@@ -181,6 +181,34 @@ class Routing:
             return f"Disconnected `{argument}`."
         return "No connected profile with that name."
 
+    def post_sessions(self, user, channel, key):
+        with self.session_links.claim_request(key) as claimed:
+            if not claimed:
+                return False
+            response = self.session_links.request_response(key)
+            if response is None:
+                try:
+                    text = self.dm_command("sessions", "", user, key)
+                except ValueError as exc:
+                    text = str(exc)
+                pages = list(markdown_chunks(text, limit=3500))
+                self.session_links.save_request_response(key, pages)
+                start = 0
+            else:
+                pages, start = response
+            for index in range(start, len(pages)):
+                page = pages[index]
+                posted = self.private(user, page, f"{key}:{index}")
+                targets = listing_targets(page, self.slack.workspace_url)
+                if targets:
+                    self.session_links.remember(channel, posted, page, targets)
+                    # Replies can arrive between reading the listing and indexing its post.
+                    self.session_links.reconcile(channel, posted)
+                self.session_links.record_request_page(
+                    key, index + 1, complete=index + 1 == len(pages)
+                )
+            return bool(pages)
+
     def pairing_allowed(self, user):
         config = self.legacy.config
         if user == self.owner_id or user in config.pairing_allowed_users:
@@ -245,20 +273,15 @@ class Routing:
             if not is_command or verified_text is None:
                 self.private(user, CONNECT_GUIDE, key)
                 return False
+            if command == "sessions":
+                posted = self.post_sessions(user, channel, key)
+                audit(body, "profile_command" if posted else "duplicate", source)
+                return False
             try:
                 result = self.dm_command(command, argument, user, key)
             except ValueError as exc:
                 result = str(exc)
-            if command == "sessions":
-                for index, page in enumerate(markdown_chunks(result, limit=3500)):
-                    posted = self.private(user, page, f"{key}:{index}")
-                    targets = listing_targets(page, self.slack.workspace_url)
-                    if targets:
-                        self.session_links.remember(channel, posted, page, targets)
-                        # Replies can arrive between reading the listing and indexing its post.
-                        self.session_links.reconcile(channel, posted)
-            else:
-                self.private(user, result, key)
+            self.private(user, result, key)
             audit(body, "profile_command", source)
             return False
 

@@ -444,6 +444,9 @@ def test_dm_sessions_lists_owned_current_sessions_across_profiles(tmp_path, monk
     bridge.store.execute(
         "UPDATE statuses SET state='complete' WHERE event_key=?", (legacy_envelope["key"],)
     )
+    bridge.conductor.session_inventory = lambda: [
+        {"workspace_id": "w-1.000001", "session_id": "s-1.000001", "state": "ready"}
+    ]
 
     router = Routing(bridge)
 
@@ -462,13 +465,18 @@ def test_dm_sessions_lists_owned_current_sessions_across_profiles(tmp_path, monk
     active_store.execute("UPDATE statuses SET state='active' WHERE event_key='T1:C1:2.000003'")
     process("U1", "3.000001", "[profile:daytona] Closed prompt")
     process("U1", "3.000002", "[close]", thread="3.000001")
+    process("U1", "3.000003", "[profile:daytona] Historical prompt")
+    active_store.execute(
+        "UPDATE statuses SET state='complete', tracking=? WHERE event_key='T1:C1:3.000003'",
+        (json.dumps({"phase": "attention"}),),
+    )
     process("U2", "4.000001", "Someone else's prompt")
     process("U1", "4.000002", "Collaborator follow-up", thread="4.000001")
 
     def fail_runtime(*args, **kwargs):
         pytest.fail("Session listing called the runtime")
 
-    # Simulate a disconnected runtime with bridge state still on the server.
+    # The Daytona runtime is disconnected. The Mac can still list its idle session.
     for runtime in [bridge.conductor, *endpoints.values()]:
         for method in ("probe", "create_session", "validate", "send", "rpc", "archive"):
             monkeypatch.setattr(runtime, method, fail_runtime)
@@ -485,11 +493,13 @@ def test_dm_sessions_lists_owned_current_sessions_across_profiles(tmp_path, monk
     assert "Legacy prompt" in text
     assert "idle" in text.lower() and "running" in text.lower()
     assert "offline" in text.lower()
+    assert "Couldn’t verify open sessions on `daytona`" in text
     for hidden in (
         "Previous generation",
         "Active follow-up",
         "Queued follow-up",
         "Closed prompt",
+        "Historical prompt",
         "Someone else's prompt",
         "Collaborator follow-up",
         permalink("C1", "4.000001"),
@@ -510,7 +520,9 @@ def test_sessions_uses_last_recorded_reply_when_slack_rate_limits_the_listing(tm
         )
         bridge.store.bind(channel, parent, {"id": "w", "active_session_id": "s"}, {})
         status = bridge.store.add_status(f"T1:{channel}:{parent}", channel, parent, "First", {})
-        bridge.store.update(status, workspace_id="w", session_id="s", status_ts="2.000002")
+        bridge.store.update(
+            status, workspace_id="w", session_id="s", status_ts="2.000002", state="active"
+        )
 
     calls = []
 
@@ -540,6 +552,44 @@ def test_dm_sessions_empty_inbox_does_not_create_a_route(tmp_path):
     assert text == "You have no active Slack sessions."
     assert bridge.store.route("T1", "D1", "1.000001") is None
     assert bridge.store.next_event() is None
+
+
+def test_dm_sessions_suppresses_replayed_request_after_router_restart(tmp_path):
+    bridge, _ = setup(tmp_path)
+    router = Routing(bridge)
+    command = event("U2", "1.000001", "sessions", direct=True)
+    assert not router.receive(command)
+    assert len(bridge.slack.posts) == 1
+
+    restarted = Routing(bridge)
+    assert not restarted.receive(command)
+    assert len(bridge.slack.posts) == 1
+
+    assert not restarted.receive(event("U2", "1.000002", "sessions", direct=True))
+    assert len(bridge.slack.posts) == 2
+
+
+def test_dm_sessions_retries_an_inventory_failure_before_rendering(tmp_path):
+    bridge, _ = setup(tmp_path)
+    router = Routing(bridge)
+    bridge.store.execute(
+        "INSERT INTO slack_routes VALUES (?,?,?,?,?)",
+        ("T1", "C1", "1.000001", "U1", router.legacy_id),
+    )
+    bridge.store.bind("C1", "1.000001", {"id": "w", "active_session_id": "s"}, {})
+    command = event("U1", "2.000001", "sessions", direct=True)
+
+    def failed_inventory():
+        raise RuntimeError("inventory failed")
+
+    bridge.conductor.session_inventory = failed_inventory
+    with pytest.raises(RuntimeError, match="inventory failed"):
+        router.receive(command)
+    assert bridge.slack.posts == []
+
+    bridge.conductor.session_inventory = list
+    assert not Routing(bridge).receive(command)
+    assert bridge.slack.posts[-1][2] == "You have no active Slack sessions."
 
 
 def test_dm_sessions_uses_saved_headless_default_model_without_runtime(tmp_path, monkeypatch):
@@ -634,7 +684,8 @@ def test_dm_sessions_filters_and_updates_bindings_with_online_inventory(tmp_path
     assert "running" not in text.lower() and "offline" not in text.lower()
 
 
-def test_dm_sessions_paginates_without_dropping_threads(tmp_path):
+@pytest.mark.parametrize("failed_page", [None, 0, 1])
+def test_dm_sessions_paginates_without_dropping_threads(tmp_path, failed_page, monkeypatch):
     bridge, _ = setup(tmp_path)
     router = Routing(bridge)
     thread_urls = []
@@ -660,14 +711,36 @@ def test_dm_sessions_paginates_without_dropping_threads(tmp_path):
         return {"messages": [{"ts": ts}]}
 
     bridge.slack.call = slack_call
-    assert not router.receive(event("U1", "2.000001", "sessions", direct=True))
+    command = event("U1", "2.000001", "sessions", direct=True)
+    if failed_page is not None:
+        successful_post = bridge.slack.post
+
+        def fail_post(*args, **kwargs):
+            if len(bridge.slack.posts) == failed_page:
+                raise OSError("Slack post failed")
+            return successful_post(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(bridge.slack, "post", fail_post)
+            with pytest.raises(OSError, match="Slack post failed"):
+                router.receive(command)
+        assert len(bridge.slack.posts) == failed_page
+
+        def unexpected_inventory():
+            pytest.fail("The replay should use the same listing snapshot")
+
+        bridge.conductor.session_inventory = unexpected_inventory
+        router = Routing(bridge)
+
+    assert not router.receive(command)
     posts = bridge.slack.posts
     assert len(posts) > 1
     assert len({key for _, _, _, key in posts}) == len(posts)
     for destination, thread, text, _ in posts:
         assert (destination, thread) == ("U1", None)
         assert len(text) <= 3500
-        assert "queued" in text.lower()
+        if "Open thread" in text:
+            assert "queued" in text.lower()
     for url in thread_urls:
         assert sum(url in text for _, _, text, _ in posts) == 1
 

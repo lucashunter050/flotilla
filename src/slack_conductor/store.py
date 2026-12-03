@@ -151,6 +151,7 @@ class Store:
                         first_value(s.prompt) OVER (thread ORDER BY s.id) AS prompt,
                         first_value(s.event_key) OVER (thread ORDER BY s.id) AS event_key,
                         max(CASE WHEN s.state!='superseded' THEN s.status_ts END) OVER thread AS reply_ts,
+                        s.state IN ('waiting','active','delivering') AS unfinished,
                         CASE
                             WHEN s.state IN ('active', 'delivering', 'complete')
                                 AND json_extract(s.tracking, '$.phase')='attention' THEN 'attention'
@@ -178,7 +179,8 @@ class Store:
                         AND s.prompt!=''
                     WINDOW thread AS (PARTITION BY t.channel, t.thread_ts)
                 )
-                SELECT channel, thread_ts, session_id, workspace_id, options, prompt, event_key, reply_ts, status, updated_at
+                SELECT channel, thread_ts, session_id, workspace_id, options, prompt, event_key,
+                    reply_ts, status, updated_at, unfinished
                 FROM ranked WHERE rank=1 ORDER BY updated_at DESC, thread_ts DESC, channel
                 """,
                 (team_id, owner_id, client_id),

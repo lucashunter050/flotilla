@@ -1,6 +1,8 @@
 """Durable link updates for posted Slack session listings."""
 
+import json
 import sqlite3
+import threading
 import time
 from collections.abc import Callable, Mapping
 from contextlib import closing, contextmanager
@@ -27,8 +29,15 @@ class SessionLinks:
 
     def __init__(self, path):
         self.path = Path(path)
+        self._request_lock = threading.Lock()
+        self._active_requests = set()
         with self._connect() as db:
             db.executescript("""
+                CREATE TABLE IF NOT EXISTS listing_requests (
+                    event_key TEXT PRIMARY KEY,
+                    pages TEXT,
+                    next_page INTEGER NOT NULL DEFAULT 0
+                );
                 CREATE TABLE IF NOT EXISTS listings (
                     channel TEXT NOT NULL,
                     ts TEXT NOT NULL,
@@ -61,6 +70,47 @@ class SessionLinks:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
             yield db
+
+    @contextmanager
+    def claim_request(self, event_key: str):
+        """Prevent concurrent handlers from rendering or posting the same request."""
+        with self._request_lock:
+            claimed = event_key not in self._active_requests
+            if claimed:
+                self._active_requests.add(event_key)
+        try:
+            yield claimed
+        finally:
+            if claimed:
+                with self._request_lock:
+                    self._active_requests.remove(event_key)
+
+    def request_response(self, event_key: str):
+        """Read the saved response, with an empty page list marking completed delivery."""
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT pages, next_page FROM listing_requests WHERE event_key=?", (event_key,)
+            ).fetchone()
+        if row is None:
+            return None
+        return json.loads(row["pages"]) if row["pages"] else [], row["next_page"]
+
+    def save_request_response(self, event_key: str, pages: list[str]):
+        with self._connect() as db:
+            db.execute(
+                "INSERT INTO listing_requests (event_key, pages) VALUES (?, ?)",
+                (event_key, json.dumps(pages)),
+            )
+
+    def record_request_page(self, event_key: str, next_page: int, *, complete: bool):
+        with self._connect() as db:
+            db.execute(
+                """
+                UPDATE listing_requests SET next_page=?, pages=CASE WHEN ? THEN NULL ELSE pages END
+                WHERE event_key=?
+                """,
+                (next_page, complete, event_key),
+            )
 
     def remember(self, channel: str, ts: str, text: str, targets: Mapping[ThreadKey, str]):
         """Save a newly posted listing and its currently published anchors."""
