@@ -5,12 +5,12 @@ from unittest.mock import Mock
 
 import pytest
 
-from slack_conductor.conductor.accessibility import _Composer
+from slack_conductor.conductor.accessibility import AccessibilityChatSelection, _Composer
 from slack_conductor.conductor.desktop import Desktop, DesktopDB, DesktopRuntime
 from slack_conductor.conductor.journal import Unconfirmed
 from slack_conductor.conductor.ui_observation import DesktopActivity
 from slack_conductor.config import Config
-from slack_conductor.runtime import Unsupported
+from slack_conductor.runtime import CONDUCTOR_CHAT_SELECTION, Unsupported
 
 
 @pytest.mark.parametrize("staged", [False, True])
@@ -54,9 +54,11 @@ def test_background_composer_requires_exact_chat_and_unlocked_desktop():
     }.get((node, key))
     assert composer._area("p", "w", "s") == "area"
     assert composer._area("p", "w", "different") is None
+    with pytest.raises(AccessibilityChatSelection):
+        composer._area("p", "w", "different", detect_other_chat=True)
     composer.app.focused_pid.assert_not_called()
     composer.app.unattended.return_value = True
-    assert composer._area("p", "w", "s") is None
+    assert composer._area("p", "w", "different", detect_other_chat=True) is None
 
 
 def test_sidebar_requires_matching_live_rest_and_durable_session_state():
@@ -150,6 +152,28 @@ def test_desktop_reports_only_working_capabilities(tmp_path):
     assert cfg.model in probe["configuration"]["models"]
     assert not probe["capabilities"]["respond"]
     assert probe["capabilities"]["close_session"]
+
+
+def test_receipt_exposes_desktop_wait_reason_without_accessing_live_ui(tmp_path):
+    cfg = Config(state_dir=tmp_path)
+    db = Mock()
+    db.pickup.return_value = None
+    db.pending.return_value = False
+    delivery = Mock()
+    delivery.wait_reason.return_value = CONDUCTOR_CHAT_SELECTION
+    runtime = DesktopRuntime(cfg, SimpleNamespace(db=db, delivery=delivery))
+    runtime.bind({"sid": "wid"})
+
+    receipt = runtime.observe("sid", prompt="hello", view="receipt")["receipt"]
+    assert receipt["state"] == "received"
+    assert receipt["wait_reason"] == CONDUCTOR_CHAT_SELECTION
+    delivery.wait_reason.assert_called_once_with("wid", "sid", "hello")
+
+    db.pickup.return_value = {"seq": 5, "turn_id": "turn"}
+    receipt = runtime.observe("sid", prompt="hello", view="receipt")["receipt"]
+    assert receipt["state"] == "picked_up"
+    assert "wait_reason" not in receipt
+    delivery.wait_reason.assert_called_once()
 
 
 def test_abandoned_steer_is_terminal_before_any_focus_or_composer_action(tmp_path):

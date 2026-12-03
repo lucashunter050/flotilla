@@ -82,7 +82,7 @@ Steering sends your correction to the running native turn. Queueing saves a sepa
 
 On Conductor 0.100, set `conductor_control = "accessibility"` in the Mac client's `config.toml` and restart the Flotilla client. Grant Accessibility access to the interpreter running the Flotilla service. Keep the Mac unlocked with Conductor open. Use your existing Slack profile and thread links.
 
-This mode opens the intended native chat for a send and can briefly bring Conductor forward. It verifies the workspace, chat, draft and native message receipt. Reading progress does not navigate the desktop. If you change chats while a message is being staged, select the intended chat to allow the recorded send to finish. Flotilla preserves unrelated drafts. New workspaces use Conductor's normal [async plan link](https://www.conductor.build/docs/reference/deep-links).
+This mode opens the intended native chat for a send and can briefly bring Conductor forward. It verifies the workspace, chat, draft and native message receipt. Reading progress does not navigate the desktop. If you change chats while a message is being staged, Flotilla tries to reopen the original chat once. If Slack asks you to select the original chat, open it in Conductor to let the recorded send finish. Flotilla preserves unrelated drafts. New workspaces use Conductor's normal [async plan link](https://www.conductor.build/docs/reference/deep-links).
 
 For multiline Slack prompts, Flotilla uses Conductor’s Edit → Paste action to preserve code blocks and blank lines. It temporarily uses the Mac’s local clipboard and restores its previous contents if it still owns them. If a password manager is using the clipboard, wait for it to clear and resend the message.
 

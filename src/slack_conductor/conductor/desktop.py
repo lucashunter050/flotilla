@@ -2,8 +2,7 @@
 
 import subprocess
 import threading
-from contextlib import contextmanager, nullcontext
-from urllib.parse import parse_qs, urlsplit
+from contextlib import ExitStack, contextmanager, nullcontext
 
 from ..runtime import Unsupported
 from .accessibility import (
@@ -12,6 +11,7 @@ from .accessibility import (
     AccessibilityRejected,
     AccessibilitySteerExpired,
     AccessibilityWaiting,
+    chat_target,
     reveal_url,
 )
 from .db import ConductorDB
@@ -33,22 +33,12 @@ def _visible_chat(inspector, *, composer=False):
     area = inspector.find(window, role="AXWebArea")
     if area is None:
         return None
-    parsed = urlsplit(str(attr(area, "AXURL") or ""))
-    parts = parsed.path.split("/")
-    query = parse_qs(parsed.query)
-    sessions = query.get("sessionId", [])
-    if (parsed.scheme, parsed.netloc) != ("tauri", "localhost") or len(parts) != 5:
-        return None
-    if (
-        parts[1] != "project"
-        or parts[3] != "workspace"
-        or query.get("activeTabType") != ["session"]
-        or len(sessions) != 1
-    ):
+    selected = chat_target(str(attr(area, "AXURL") or ""))
+    if selected is None:
         return None
     if composer and inspector.find(area, role="AXGroup", description="composer") is None:
         return None
-    return parts[4], sessions[0]
+    return selected[1:]
 
 
 @contextmanager
@@ -74,8 +64,7 @@ def selected_chat(wid, sid, *, staging=None):
         yield
     finally:
         if switched and _visible_chat(app) == target:
-            # A retry checks the already selected editor without navigating.
-            # Keep it reachable if this operation still owns a staging intent.
+            # Keep the chat reachable while this operation owns a staging intent.
             if previous_chat and previous_chat != target and not (staging and staging()):
                 subprocess.run(
                     ["/usr/bin/open", "-g", reveal_url(*previous_chat)], timeout=5, check=False
@@ -112,7 +101,7 @@ class Desktop:
         from .ui_observation import DesktopActivity
 
         self.config = config
-        self.delivery = AccessibilityDelivery(config)
+        self.delivery = AccessibilityDelivery(config, reselect=self._reselect)
         self.provision = AccessibilityProvisioning(config)
         self.db = DesktopDB(config.conductor_db, self.delivery, DesktopActivity())
         self.legacy = Journal(config.state_dir / "native.sqlite")
@@ -129,6 +118,21 @@ class Desktop:
 
     def close(self):
         pass
+
+    @contextmanager
+    def _reselect(self, wid, sid, message_id):
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(
+                    selected_chat(
+                        wid,
+                        sid,
+                        staging=lambda: self.delivery.attempt_phase(sid, message_id) == "staging",
+                    )
+                )
+            except (RuntimeError, subprocess.SubprocessError, OSError) as exc:
+                raise AccessibilityRejected("Could not reopen the original Conductor chat") from exc
+            yield
 
     def new_workspace(self, key):
         old_id = identity("workspace:" + key)
@@ -199,8 +203,7 @@ class Desktop:
                         return warning
                 except AccessibilitySteerExpired as expired:
                     raise Unsupported(str(expired)) from expired
-                # A focused user can change tabs during an attempted edit. Future
-                # retries may reconcile or finish it, but never reclaim focus.
+                # A retry can reconcile the original attempt or finish staging.
                 raise Unconfirmed(str(exc)) from exc
             raise Unsupported(str(exc)) from exc
         return warning
@@ -236,6 +239,9 @@ class Desktop:
 
 
 class DesktopRuntime(ConductorRuntime):
+    def _receipt_wait_reason(self, wid, sid, prompt):
+        return self.native.delivery.wait_reason(wid, sid, prompt)
+
     def bind(self, bindings):
         self.receipts.bind(bindings)
 

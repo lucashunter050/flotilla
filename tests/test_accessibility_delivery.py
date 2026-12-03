@@ -1,11 +1,12 @@
 import sqlite3
 import threading
-from contextlib import closing
+from contextlib import closing, contextmanager
 from types import SimpleNamespace
 
 import pytest
 
 from slack_conductor.conductor.accessibility import (
+    AccessibilityChatSelection,
     AccessibilityDelivery,
     AccessibilityRejected,
     AccessibilitySteerExpired,
@@ -13,6 +14,7 @@ from slack_conductor.conductor.accessibility import (
     _Composer,
     _exact_target,
 )
+from slack_conductor.runtime import CONDUCTOR_CHAT_SELECTION
 
 
 @pytest.fixture
@@ -273,6 +275,92 @@ def test_retry_recovers_staging_without_repeating_edit(config, move_at):
     assert result["native_message_id"] == "native"
     assert ax.edits == attempts_after_recovery
     assert ax.presses == 1
+
+
+@pytest.mark.parametrize("reopen_succeeds", [False, True])
+def test_staging_reselects_original_chat_once_across_restarts(config, reopen_succeeds):
+    ax = Composer(config)
+    original = ax.target
+    other = ("repo", "wid", "other")
+    ax.on_enter = lambda: setattr(ax, "target", other)
+
+    def open_chat(*target):
+        if target != ax.target:
+            raise AccessibilityChatSelection()
+
+    ax.open = open_chat
+    navigations = []
+
+    @contextmanager
+    def reselect(wid, sid, message_id):
+        navigations.append((wid, sid, message_id))
+        if reopen_succeeds:
+            ax.target = original
+        yield
+
+    def restart():
+        return AccessibilityDelivery(config, ax, reselect=reselect, receipt_timeout=0)
+
+    args = ("wid", "sid", "hello")
+    delivery = restart()
+    with pytest.raises(AccessibilityRejected, match="switched"):
+        delivery.send(*args, message_id="logical")
+    assert delivery.wait_reason(*args) is None
+    assert navigations == []
+
+    if reopen_succeeds:
+        assert restart().send(*args, message_id="logical")["native_message_id"] == "native"
+    else:
+        for _ in range(2):
+            delivery = restart()
+            with pytest.raises(AccessibilityChatSelection):
+                delivery.send(*args, message_id="logical")
+            assert delivery.wait_reason(*args) == CONDUCTOR_CHAT_SELECTION
+            assert delivery.wait_reason("wid", "other", "hello") is None
+            assert delivery.wait_reason("wid", "sid", "different") is None
+            assert ax.edits == 1 and ax.presses == 0
+
+        ax.target = original
+        ax.draft = "human replacement"
+        with pytest.raises(AccessibilityRejected, match="unsent draft"):
+            restart().send(*args, message_id="logical")
+        assert restart().wait_reason(*args) is None
+        assert ax.draft == "human replacement"
+        ax.draft = "hello"
+        assert restart().send(*args, message_id="logical")["native_message_id"] == "native"
+
+    assert restart().wait_reason(*args) is None
+    assert navigations == [("wid", "sid", "logical")]
+    assert ax.edits == ax.presses == 1
+
+
+def test_reopening_rechecks_for_receipt_before_touching_composer(config):
+    ax = Composer(config)
+    ax.move_at = 3
+    delivery = AccessibilityDelivery(config, ax, receipt_timeout=0)
+    with pytest.raises(AccessibilityRejected, match="switched"):
+        delivery.send("wid", "sid", "hello", message_id="logical")
+
+    wrong_chat = True
+
+    def open_chat(*target):
+        if wrong_chat:
+            raise AccessibilityChatSelection()
+
+    @contextmanager
+    def reselect(*args):
+        nonlocal wrong_chat
+        add_message(config, "manual")
+        ax.draft = ""
+        wrong_chat = False
+        yield
+
+    ax.open = open_chat
+    recovered = AccessibilityDelivery(config, ax, reselect=reselect, receipt_timeout=0)
+    assert recovered.send("wid", "sid", "hello", message_id="logical")["native_message_id"] == (
+        "manual"
+    )
+    assert ax.edits == 1 and ax.presses == 0 and ax.views == 3
 
 
 def test_staging_retry_preserves_replacement_human_draft(config):
