@@ -4,6 +4,7 @@ from slack_conductor.conductor.journal import Unconfirmed
 from slack_conductor.config import Config
 from slack_conductor.lifecycle import Turn
 from slack_conductor.poller import Poller
+from slack_conductor.runtime import CONDUCTOR_CHAT_SELECTION
 from slack_conductor.slack_app import Bridge
 from tests.support import message, result, status
 
@@ -14,6 +15,32 @@ def runtime(epoch, state, tasks=()):
         "activity": state,
         "jobs": [{"id": t} for t in tasks],
     }
+
+
+def test_saved_mac_message_distinguishes_chat_selection_from_disconnect(bridge_state):
+    store, _, db, slack = bridge_state
+    row = status(store, "saved", "hello")
+    receipt = {"state": "received", "wait_reason": CONDUCTOR_CHAT_SELECTION}
+    db.receipt = lambda *_: receipt
+    db.workspace = lambda _: {"workspace_path": "/workspaces/ttd/tianjin", "state": "ready"}
+    db.session = lambda _: {"status": "reconnecting"}
+    db.online = lambda: True
+    poller = Poller(store, db, slack)
+    poller.tick()
+    assert "Message saved. Open the tianjin chat in Conductor to continue." in slack.edits[-1][1]
+    poller.tick()
+    assert len(slack.edits) == 1
+    db.online = lambda: False
+    poller.tick()
+    assert "Reconnecting" in slack.edits[-1][1]
+    db.online = lambda: True
+    poller.tick()
+    assert "Message saved" in slack.edits[-1][1]
+    receipt.pop("wait_reason")
+    poller.tick()
+    assert store.status(row)["latest"] == "queued"
+    assert "Reconnecting" in slack.edits[-1][1]
+    assert store.status(row)["state"] == "waiting"
 
 
 def test_helper_restart_retains_background_tasks_and_old_result():
