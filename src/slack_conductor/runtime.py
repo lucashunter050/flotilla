@@ -3,6 +3,7 @@
 from typing import Protocol
 
 RUNTIME_VERSION = 2
+CONDUCTOR_CHAT_SELECTION = "conductor_chat_selection"
 OPERATIONS = frozenset(
     {
         "probe",

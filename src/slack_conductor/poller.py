@@ -1,10 +1,12 @@
 import json
 import logging
 import time
+from pathlib import PurePath
 
 from .headless.disk import DISK_WAIT_DETAIL, DISK_WAIT_REASON
 from .lifecycle import Turn
 from .presentation import live, pages, render
+from .runtime import CONDUCTOR_CHAT_SELECTION
 from .runtime_events import classify
 from .uploads import Uploads
 
@@ -164,13 +166,17 @@ class Poller:
                             )
                             self.finish(status, text, "attention")
                             continue
-                        if receipt.get("wait_reason") == DISK_WAIT_REASON:
-                            if status["latest"] != DISK_WAIT_REASON:
-                                self.store.update(status["id"], latest=DISK_WAIT_REASON)
-                        elif status["latest"] == DISK_WAIT_REASON:
-                            self.store.update(status["id"], latest="queued")
-                        if state == "pending" and status["latest"] != "steering":
-                            self.store.update(status["id"], latest="steering")
+                        wait_reason = receipt.get("wait_reason")
+                        if wait_reason in (DISK_WAIT_REASON, CONDUCTOR_CHAT_SELECTION):
+                            latest = wait_reason
+                        elif state == "pending":
+                            latest = "steering"
+                        elif status["latest"] in (DISK_WAIT_REASON, CONDUCTOR_CHAT_SELECTION):
+                            latest = "queued"
+                        else:
+                            latest = status["latest"]
+                        if latest != status["latest"]:
+                            self.store.update(status["id"], latest=latest)
                         pickup = (
                             {"seq": receipt["seq"], "turn_id": receipt["segment_id"]}
                             if state == "picked_up"
@@ -220,6 +226,16 @@ class Poller:
         if workspace["state"] == "archived":
             self.finish(status, Turn.load(status["tracking"]).content, "archived")
             self.store.thread_state(status, "archived")
+            return
+        if status["state"] == "waiting" and status["latest"] == CONDUCTOR_CHAT_SELECTION:
+            # An unselected chat can also report a stale native snapshot.
+            name = PurePath(workspace.get("workspace_path") or "").name
+            chat = f"the {name[:55]} chat" if name else "the original chat"
+            text = render("waiting", detail=f"Message saved. Open {chat} in Conductor to continue.")
+            if self.last_text.get(status["id"]) != text:
+                self.slack.edit(status, text)
+                self.last_text[status["id"]] = text
+            self.idle_since.pop(status["id"], None)
             return
         session = self.db.session(status["session_id"])
         now = self.clock()
