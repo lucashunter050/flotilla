@@ -7,7 +7,13 @@ import threading
 import time
 from concurrent.futures import Future
 
+from ..uploads import MAX_BYTES
+from .codex_images import saved_image
 from .process_host import Rejected, write_json_line
+
+MAX_EVENT = 2_000_000
+# A native image completion can contain both the saved path and a base64 copy.
+MAX_IMAGE_EVENT = MAX_EVENT + 4 * ((MAX_BYTES + 2) // 3)
 
 
 def text_input(prompt):
@@ -71,12 +77,24 @@ class CodexServer:
 
     def _read(self):
         try:
-            for line in iter(lambda: self.process.stdout.readline(2_000_001), ""):
-                if len(line) > 2_000_000:
+            for line in iter(lambda: self.process.stdout.readline(MAX_IMAGE_EVENT + 1), ""):
+                if len(line) > MAX_IMAGE_EVENT:
                     raise RuntimeError("Headless event exceeded size limit")
                 source = json.loads(line)
                 if not isinstance(source, dict):
                     raise TypeError("Invalid Codex app-server message")
+                if len(line) > MAX_EVENT:
+                    params = source.get("params")
+                    item = params.get("item") if isinstance(params, dict) else None
+                    if not (
+                        source.get("method") == "item/completed"
+                        and isinstance(item, dict)
+                        and item.get("type") == "imageGeneration"
+                    ):
+                        raise RuntimeError("Headless event exceeded size limit")
+                    if saved_image(item, params.get("threadId")) is not None:
+                        item.pop("result", None)
+                del line
                 request_id = source.get("id")
                 if request_id is None:
                     self.events.put(source)

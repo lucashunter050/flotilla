@@ -168,7 +168,23 @@ else:
             assert params['threadId'] == identity
             send(id=req_id, result={'turn': turn})
             prompt = params['input'][0]['text']
-            if prompt not in {'steer-me', 'reject-steer', 'disconnect-steer'}:
+            if prompt == 'generate images':
+                import base64
+                data = b'\\x89PNG\\r\\n\\x1a\\n' + bytes(1_550_000)
+                folder = Path(os.environ['CODEX_HOME']) / 'generated_images' / identity
+                folder.mkdir(parents=True)
+                saved = folder / 'the cover.png'
+                saved.write_bytes(data)
+                item = {'type': 'imageGeneration', 'status': 'completed',
+                        'savedPath': str(saved), 'result': base64.b64encode(data).decode()}
+                for who in ('other', turn['id'], turn['id']):
+                    send(method='item/completed', params={'threadId': identity, 'turnId': who,
+                         'item': item if who == turn['id'] else dict(item, savedPath='/other.png')})
+                send(method='item/completed', params={'threadId': identity, 'turnId': turn['id'],
+                     'item': {'type': 'imageGeneration', 'status': 'completed',
+                              'result': base64.b64encode(data[:15]).decode()}})
+                done('')
+            elif prompt not in {'steer-me', 'reject-steer', 'disconnect-steer'}:
                 done()
         elif method == 'turn/steer':
             assert params['threadId'] == identity and params['expectedTurnId'] == turn['id']
@@ -230,6 +246,40 @@ def _wait(predicate, timeout=5):
             return
         time.sleep(0.02)
     raise AssertionError("headless worker did not reach expected state")
+
+
+def test_codex_large_image_only_turn_reaches_file_delivery(tmp_path, monkeypatch):
+    config, calls = _fixture(tmp_path, "codex")
+    monkeypatch.setenv("HEADLESS_CALLS", str(calls))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
+    runtime = HeadlessRuntime(config)
+    created = runtime.create("image-create", {"engine": "codex"})
+    sid = created["session_id"]
+    runtime.submit("send", sid, "user-message", "run", "generate images", {})
+    runtime.start({sid: sid})
+    try:
+        _wait(
+            lambda: any(row["event"]["kind"] == "result" for row in runtime.observe(sid)["events"])
+        )
+        _wait(lambda: runtime.observe(sid, view="snapshot")["rest"]["confirmed"])
+        events = [row["event"] for row in runtime.observe(sid)["events"]]
+        result = next(e["text"] for e in events if e["kind"] == "result")
+        assert "the%20cover.png" in result
+        assert len(json.dumps(events)) < 8_000
+        plan = runtime.files(
+            "files.prepare",
+            {
+                "key": "reply",
+                "workspace_id": created["workspace_id"],
+                "session_id": sid,
+                "status": {"id": 1, "event_key": "reply", "result": result},
+            },
+        )
+        assert len(plan["refs"]) == len(plan["files"]) == 2
+        assert all(f["image"] and not f["error"] for f in plan["files"])
+        assert sorted(f["length"] for f in plan["files"]) == [15, 1_550_008]
+    finally:
+        runtime.shutdown()
 
 
 @pytest.mark.parametrize("engine", ["claude", "codex"])
