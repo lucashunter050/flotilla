@@ -242,13 +242,17 @@ def test_block_limit_continuations_resume_after_delivery_failure(bridge_state):
     assert store.status(sid)["state"] == "complete"
 
 
-@pytest.mark.parametrize("can_render_after_share", [True, False])
-def test_private_slack_image_is_shared_before_retrying_inline_block(can_render_after_share):
+@pytest.mark.parametrize("ready_on, expected_delays", [(3, []), (5, [1, 3]), (None, [1, 3])])
+def test_private_slack_image_is_shared_before_retrying_inline_block(
+    monkeypatch, ready_on, expected_delays
+):
+    delays = []
+    monkeypatch.setattr("slack_conductor.slack_io.time.sleep", delays.append)
     calls = []
 
     def update(**kwargs):
         calls.append(kwargs)
-        if kwargs["blocks"] and (len(calls) == 1 or not can_render_after_share):
+        if kwargs["blocks"] and (ready_on is None or len(calls) < ready_on):
             response = SlackResponse(
                 client=None,
                 http_verb="POST",
@@ -269,7 +273,8 @@ def test_private_slack_image_is_shared_before_retrying_inline_block(can_render_a
         images={link: "F1"},
         file_ids=["F1"],
     )
-    assert calls[0] == calls[2]
+    assert delays == expected_delays
+    assert all(c == calls[0] for c in calls[2:])
     assert calls[1] == calls[0] | {"blocks": []}
     assert calls[0]["blocks"][-1]["slack_file"] == {"id": "F1"}
     assert all(c["file_ids"] == ["F1"] and c["ts"] == "2" for c in calls)
