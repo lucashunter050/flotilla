@@ -69,7 +69,16 @@ class SlackIO:
             # Markdown expands server-side and can exceed Slack's 50-block limit.
             # The rejected write had no effect; deliver all text and clear stale blocks.
             log.warning("Slack rejected Markdown blocks; delivering text fallback")
-            return self.call(method, **(kwargs | {"blocks": []}))
+            delivered = self.call(method, **(kwargs | {"blocks": []}))
+            if kwargs.get("file_ids") and any(b.get("slack_file") for b in kwargs["blocks"]):
+                # The fallback shares private files with the thread. Slack can
+                # now resolve the image blocks on this same status message.
+                try:
+                    return self.call(method, **kwargs)
+                except SlackApiError as retry:
+                    if retry.response.get("error") not in {"invalid_blocks", "msg_too_long"}:
+                        raise
+            return delivered
 
     def delete(self, status):
         try:

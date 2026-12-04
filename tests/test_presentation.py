@@ -240,3 +240,36 @@ def test_block_limit_continuations_resume_after_delivery_failure(bridge_state):
     assert len(slack.edits) == 1
     assert [p[2] for p in slack.posts] == pages("done", answer)[1:]
     assert store.status(sid)["state"] == "complete"
+
+
+@pytest.mark.parametrize("can_render_after_share", [True, False])
+def test_private_slack_image_is_shared_before_retrying_inline_block(can_render_after_share):
+    calls = []
+
+    def update(**kwargs):
+        calls.append(kwargs)
+        if kwargs["blocks"] and (len(calls) == 1 or not can_render_after_share):
+            response = SlackResponse(
+                client=None,
+                http_verb="POST",
+                api_url="https://slack.com/api/chat.update",
+                req_args={},
+                data={"ok": False, "error": "invalid_blocks"},
+                headers={},
+                status_code=200,
+            )
+            raise SlackApiError("rejected", response)
+        return {"ts": "2"}
+
+    slack = SlackIO(SimpleNamespace(chat_update=update))
+    link = "https://slack.example/files/cover"
+    slack.edit(
+        {"channel": "DTEST", "status_ts": "2"},
+        render("done", f"![Cover]({link})"),
+        images={link: "F1"},
+        file_ids=["F1"],
+    )
+    assert calls[0] == calls[2]
+    assert calls[1] == calls[0] | {"blocks": []}
+    assert calls[0]["blocks"][-1]["slack_file"] == {"id": "F1"}
+    assert all(c["file_ids"] == ["F1"] and c["ts"] == "2" for c in calls)
