@@ -41,6 +41,12 @@ def command(config, engine, native_id, *, first=False, spec=None):
             args += ["--model", model]
         if effort:
             args += ["--effort", effort]
+        guidance = getattr(config, "client_guidance", {}).get("claude")
+        if guidance is not None:
+            # A resumed Claude otherwise reuses its original system prompt.
+            args += ["--system-prompt-snapshot", "off"]
+            if guidance:
+                args += ["--append-system-prompt", guidance]
         return args
     if engine == "codex":
         return [str(config.codex_binary), "app-server", "--listen", "stdio://"]

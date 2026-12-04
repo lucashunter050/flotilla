@@ -2,6 +2,21 @@
 
 The headless client runs Claude or Codex in a repository on its host. It can share the Slack server with Conductor and other paired clients. Pair each worker with a separate credential and profile using the [client setup guide](connect-client.md). The operator can also provision a dedicated standalone control server as described below.
 
+## Client guidance
+
+To give Claude instructions specific to a worker, add a table to the end of its `config.toml`:
+
+```toml
+[client_guidance]
+claude = """
+For timed checks, start one Bash sleep with run_in_background=true.
+After it completes, do the check and start another wait only if needed.
+If the wait is interrupted, resume polling only at the user's request.
+"""
+```
+
+Restart the worker after editing the file. The guidance is appended to Claude’s system prompt on new and resumed turns and requires Claude Code 2.1.257 or later. Set `claude = ""` to clear guidance on resume. A background wait lasts only while the worker and its Claude process keep running.
+
 ## Build and provision
 
 Members of the Daytona organization can access running sandboxes, including
