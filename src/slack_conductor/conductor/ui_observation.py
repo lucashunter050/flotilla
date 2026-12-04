@@ -20,6 +20,7 @@ def sidebar_statuses():
     inspector.app = AX.AXUIElementCreateApplication(inspector.pid)
     if inspector.unattended():
         return {}
+    inspector.request_renderer_accessibility()
     window = inspector.window()
     if window is None:
         return {}

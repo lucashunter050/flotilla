@@ -133,6 +133,34 @@ def test_console_search_reaches_prompt_before_large_log(monkeypatch):
     assert module.Inspector.draft(prompt) == "unsent command"
 
 
+@pytest.mark.parametrize("set_error", [0, -25205])
+def test_connect_requests_renderer_accessibility_for_conductor(monkeypatch, set_error):
+    module = inspector_module(monkeypatch)
+    ax = module.Inspector()
+    app = object()
+    requests = []
+    monkeypatch.setattr(module, "incarnation", lambda: "23:running")
+    monkeypatch.setattr(module.AX, "AXIsProcessTrusted", lambda: True, raising=False)
+
+    def create_application(pid):
+        assert pid == 23
+        return app
+
+    def set_attribute(element, name, value):
+        requests.append((element, name, value))
+        return set_error
+
+    monkeypatch.setattr(
+        module.AX, "AXUIElementCreateApplication", create_application, raising=False
+    )
+    monkeypatch.setattr(module.AX, "AXUIElementSetAttributeValue", set_attribute, raising=False)
+
+    ax.connect()
+
+    assert ax.app is app
+    assert requests == [(app, "AXManualAccessibility", True)]
+
+
 def test_offscreen_ax_window_still_switches_and_restores_aerospace(monkeypatch):
     from types import SimpleNamespace
 
