@@ -128,6 +128,15 @@ class Inspector:
         self.incarnation = current
         self.pid = int(current.split(":", 1)[0])
         self.app = AX.AXUIElementCreateApplication(self.pid)
+        self.request_renderer_accessibility()
+
+    def request_renderer_accessibility(self):
+        # Electron can expose only native window chrome until an AX client
+        # explicitly requests access to its renderer.
+        try:
+            self.set(self.app, "AXManualAccessibility", True)
+        except RuntimeError:
+            log.debug("Requesting Electron renderer accessibility failed", exc_info=True)
 
     def window(self):
         windows = attr(self.app, "AXWindows") or []
@@ -202,12 +211,7 @@ class Inspector:
             return self.find(role="AXWebArea")
 
         if web_area() is None:
-            # Electron can expose only native window chrome until an AX client
-            # explicitly requests access to its renderer.
-            try:
-                self.set(self.app, "AXManualAccessibility", True)
-            except RuntimeError:
-                log.debug("Requesting Electron renderer accessibility failed", exc_info=True)
+            self.request_renderer_accessibility()
             self.wait(web_area, unavailable, 5)
 
     def console_tab(self):
