@@ -71,13 +71,19 @@ class SlackIO:
             log.warning("Slack rejected Markdown blocks; delivering text fallback")
             delivered = self.call(method, **(kwargs | {"blocks": []}))
             if kwargs.get("file_ids") and any(b.get("slack_file") for b in kwargs["blocks"]):
-                # The fallback shares private files with the thread. Slack can
-                # now resolve the image blocks on this same status message.
-                try:
-                    return self.call(method, **kwargs)
-                except SlackApiError as retry:
-                    if retry.response.get("error") not in {"invalid_blocks", "msg_too_long"}:
-                        raise
+                # Slack may take a moment to resolve a newly shared private file.
+                # Each edit targets the same message, with the file already attached.
+                for delay in (0, 1, 3):
+                    if delay:
+                        time.sleep(delay)
+                    try:
+                        return self.call(method, **kwargs)
+                    except SlackApiError as retry:
+                        reason = retry.response.get("error")
+                        if reason == "msg_too_long":
+                            break
+                        if reason != "invalid_blocks":
+                            raise
             return delivered
 
     def delete(self, status):
