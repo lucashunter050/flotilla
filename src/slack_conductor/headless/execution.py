@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 
 from .claude_stream import ClaudeStream
+from .codex_images import attach_images, generated_image
 from .codex_server import CodexServer, text_input
 from .disk import DiskPressure, disk_retry_delay
 from .engines import codex_notification, codex_thread_options, command, decode
@@ -514,10 +515,26 @@ class Execution:
                 "effort": resumed.get("reasoningEffort", spec["effort"]),
             }
         )
+        images = []
+        answer = ""
         for source in codex.notifications():
             event = codex_notification(source, thread_id, turn_id, resumed.get("model"))
             if not event:
                 continue
+            if event["type"] == "image.completed":
+                image = generated_image(event["item"], thread_id)
+                if image:
+                    images.append(image)
+                continue
+            item = event.get("item", {})
+            if item.get("type") == "agent_message" and item.get("text"):
+                answer = item["text"]
+            if images and event["type"] == "turn.completed":
+                event["text"] = attach_images(answer, images, session["path"])
+            elif images and event["type"] == "turn.failed":
+                event["error_text"] = attach_images(
+                    event["error_text"] or "Headless turn failed", images, session["path"]
+                )
             yield json.dumps(event)
 
     def _has_picked_up(self, sid):

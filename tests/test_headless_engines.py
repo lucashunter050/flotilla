@@ -100,3 +100,21 @@ def test_codex_model_error_is_actionable_and_omits_untrusted_details():
     assert result["error"]
     assert "example-model is unavailable" in result["text"]
     assert "sensitive details" not in result["text"]
+
+
+def test_codex_image_links_preserve_caption_and_exclude_other_files(tmp_path, monkeypatch):
+    from slack_conductor.headless.codex_images import attach_images, generated_image
+
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    folder = tmp_path / "generated_images" / "thread"
+    folder.mkdir(parents=True)
+    cover = folder / "cover.png"
+    cover.touch()
+    caption = f"Both figures on deck.\n\n![Cover]({cover.as_uri()})"
+    assert attach_images(caption, [cover, cover], tmp_path) == caption
+    outside = tmp_path / "private"
+    outside.touch()
+    (folder / "link.png").symlink_to(outside)
+    for path in (outside, folder / "link.png"):
+        assert generated_image({"savedPath": str(path)}, "thread") is None
+    assert generated_image({"savedPath": str(cover)}, "../thread") is None

@@ -66,7 +66,10 @@ def decode(engine, line):
         if kind == "thread.started":
             return source.get("thread_id"), {"kind": "started"}
         if kind in {"turn.started", "turn.completed"}:
-            return None, {"kind": "started" if kind == "turn.started" else "result", "text": ""}
+            return None, {
+                "kind": "started" if kind == "turn.started" else "result",
+                "text": source.get("text", ""),
+            }
         if kind == "turn.failed":
             return None, {
                 "kind": "result",
@@ -153,6 +156,12 @@ def codex_notification(source, thread_id, turn_id, model):
             return {"type": "turn.failed", "error_text": error_text}
     if method in {"item/started", "item/completed"} and params.get("turnId") == turn_id:
         item = params.get("item", {})
+        if (
+            method == "item/completed"
+            and item.get("type") == "imageGeneration"
+            and item.get("status") == "completed"
+        ):
+            return {"type": "image.completed", "item": item}
         kind = {
             "agentMessage": "agent_message",
             "commandExecution": "command_execution",
