@@ -498,10 +498,10 @@ class AccessibilityDelivery:
             "SELECT 1 FROM attachments WHERE session_id=? AND is_draft=1 LIMIT 1", (sid,)
         ):
             raise AccessibilityRejected("The Conductor composer has staged attachments")
-        if self.db.query(
-            "SELECT 1 FROM session_messages WHERE session_id=? AND role='user' "
+        if self.db.transcript_query(
+            sid,
+            "SELECT 1 FROM transcript WHERE role='user' "
             "AND sent_at IS NULL AND cancelled_at IS NULL LIMIT 1",
-            (sid,),
         ) or (
             "session_messages_outbox" in tables
             and self.db.query(
@@ -532,11 +532,12 @@ class AccessibilityDelivery:
         if self.db.session(sid)["status"] != "idle":
             return False
         return bool(
-            self.db.query(
-                "SELECT 1 FROM session_messages WHERE session_id=? AND turn_id=? AND role='assistant' "
+            self.db.transcript_query(
+                sid,
+                "SELECT 1 FROM transcript WHERE turn_id=? AND role='assistant' "
                 "AND CASE WHEN json_valid(content) THEN json_extract(content, '$.type') END='result' "
                 "LIMIT 1",
-                (sid, turn_id),
+                (turn_id,),
             )
         )
 
@@ -545,11 +546,12 @@ class AccessibilityDelivery:
     ):
         deadline = time.monotonic() + self.receipt_timeout
         while True:
-            rows = self.db.query(
-                "SELECT id, turn_id, sent_at, cancelled_at FROM session_messages "
-                "WHERE session_id=? AND rowid>? "
+            rows = self.db.transcript_query(
+                sid,
+                "SELECT id, turn_id, sent_at, cancelled_at FROM transcript "
+                "WHERE rowid>? "
                 "AND role='user' AND content=? LIMIT 2",
-                (sid, cursor, prompt),
+                (cursor, prompt),
             )
             if (
                 staging

@@ -65,6 +65,35 @@ def test_current_result_can_confirm_idle_without_sidebar(source):
     )
 
 
+def test_event_result_confirms_idle_until_user_message_is_queued(source):
+    db, session = source
+    with closing(sqlite3.connect(db.path)) as conn, conn:
+        conn.executescript("""
+            DROP TABLE session_messages;
+            CREATE TABLE session_events (
+                session_id TEXT, session_index INTEGER, event_type TEXT, content TEXT,
+                event_id TEXT, received_at TEXT, reverted_at TEXT
+            );
+            INSERT INTO session_events VALUES (
+                's', 0, 'userMessage',
+                '{"id":"user","message":"message","turnId":"turn","state":"sent"}',
+                'input', '2026-11-30T20:30:00Z', NULL
+            ), (
+                's', 1, 'agent', '{"turnId":"turn","rawPayload":{"type":"result"}}',
+                'result', '2026-11-30T20:30:01Z', NULL
+            );
+        """)
+    assert persisted_idle(db, session, START)
+    with closing(sqlite3.connect(db.path)) as conn, conn:
+        conn.execute("""
+            INSERT INTO session_events VALUES (
+                's', 2, 'userMessage', '{"id":"pending","message":"queued","state":"queued"}',
+                'pending', '2026-11-30T20:30:03Z', NULL
+            )
+        """)
+    assert not persisted_idle(db, session, START)
+
+
 @pytest.mark.parametrize(
     ("statement", "args"),
     [

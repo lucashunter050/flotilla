@@ -70,7 +70,7 @@ class NativeDB(ConductorDB):
 
     def accepted(self, sid, mid):
         return bool(
-            self.query("SELECT id FROM session_messages WHERE id=? AND session_id=?", (mid, sid))
+            self.transcript_query(sid, "SELECT id FROM transcript WHERE id=?", (mid,))
             or self.query(
                 "SELECT message_id FROM session_messages_outbox WHERE message_id=? AND session_id=?",
                 (mid, sid),
