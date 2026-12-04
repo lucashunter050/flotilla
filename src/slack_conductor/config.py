@@ -15,6 +15,7 @@ class Config:
     conductor_control: str = "native"
     engine: str = "claude"
     claude_binary: str = "claude"
+    client_guidance: dict[str, str] = field(default_factory=dict)
     codex_binary: str = "codex"
     engine_model: str = ""
     engine_effort: str = ""
@@ -73,6 +74,14 @@ class Config:
                     path_value = root / path_value
                 data[key] = path_value.resolve()
         cfg = cls(**data)
+        if not isinstance(cfg.client_guidance, dict) or cfg.client_guidance.keys() - {"claude"}:
+            raise ValueError("client_guidance must be a table with only a claude entry")
+        if cfg.client_guidance:
+            guidance = cfg.client_guidance["claude"]
+            if not isinstance(guidance, str) or "\x00" in guidance:
+                raise ValueError("client_guidance.claude must be text without NUL characters")
+            if cfg.mode != "client" or cfg.runtime_adapter != "headless":
+                raise ValueError("client_guidance requires a headless client")
         if cfg.send_mode not in {"queue", "steer"}:
             raise ValueError("send_mode must be queue or steer")
         if cfg.mode not in {"server", "client"}:

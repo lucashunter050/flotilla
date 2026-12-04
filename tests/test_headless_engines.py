@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from slack_conductor.config import Config
 from slack_conductor.headless.engines import (
     codex_notification,
@@ -7,6 +9,22 @@ from slack_conductor.headless.engines import (
     command,
     decode,
 )
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_client_guidance_applies_to_fresh_and_resumed_claude(tmp_path, first):
+    guidance = "Use a background wait.\nStop when requested."
+    (tmp_path / "config.toml").write_text(
+        f'runtime_adapter = "headless"\nstate_dir = {json.dumps(str(tmp_path))}\n'
+        f"[client_guidance]\nclaude = {json.dumps(guidance)}\n"
+    )
+    config = Config.load(tmp_path)
+    argv = command(config, "claude", "sid", first=first)
+    assert argv[-4:] == ["--system-prompt-snapshot", "off", "--append-system-prompt", guidance]
+    assert "--append-system-prompt" not in command(config, "codex", "sid", first=first)
+    config.client_guidance["claude"] = ""
+    assert command(config, "claude", "sid", first=first)[-2:] == ["--system-prompt-snapshot", "off"]
+    assert "--system-prompt-snapshot" not in command(Config(), "claude", "sid", first=first)
 
 
 def test_explicit_session_resume_and_permissions_are_preserved():

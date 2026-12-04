@@ -36,6 +36,22 @@ def test_invalid_send_mode_fails_before_creating_state(tmp_path):
     assert not state.exists()
 
 
+@pytest.mark.parametrize(
+    ("setting", "adapter"),
+    [
+        ('client_guidance = "oops"', "headless"),
+        ("[client_guidance]\ncodex = 'oops'", "headless"),
+        ("[client_guidance]\nclaude = 3", "headless"),
+        ('[client_guidance]\nclaude = "\\u0000"', "headless"),
+        ("[client_guidance]\nclaude = 'oops'", "conductor"),
+    ],
+)
+def test_invalid_client_guidance(tmp_path, setting, adapter):
+    (tmp_path / "config.toml").write_text(f'runtime_adapter = "{adapter}"\n{setting}\n')
+    with pytest.raises(ValueError, match="client_guidance"):
+        Config.load(tmp_path)
+
+
 def test_headless_config_defaults_to_steering(tmp_path):
     (tmp_path / "config.toml").write_text(
         f'runtime_adapter = "headless"\nstate_dir = {json.dumps(str(tmp_path / "state"))}\n'
