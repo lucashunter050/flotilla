@@ -4,7 +4,7 @@
 
 Mention **@flotilla** in Slack or send it a DM to start an agent in your configured repository. In a channel, mention **@flotilla** on each follow-up to continue the thread’s session. Flotilla edits its status message as the agent works and delivers the answer and files in that thread.
 
-With the Conductor client, the agent runs on your Mac. With a headless client, it runs Claude or Codex in its configured repository on Daytona. Flotilla routes each new Slack thread to the first summoner’s default or named profile. Registered teammates can prompt the same agent. Its owner controls approvals, interruption and session replacement.
+With the Conductor client, the agent runs on your Mac. With a headless client, it runs Claude or Codex in its configured repository on a cloud machine. Flotilla routes each new Slack thread to the first summoner’s default or named profile. Sessions are multiplayer: registered teammates can prompt the same agent. Its owner controls approvals, interruption and session replacement.
 
 ## Install
 
