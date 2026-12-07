@@ -69,15 +69,21 @@ def _cache_is_safe(path, root):
     return True
 
 
-def _remove_cache(path, root):
+def _remove_cache(path, root, *, identity=None):
     # Keep the deletion anchored to real directories even if an ancestor is renamed.
     with ExitStack() as stack:
         directory = None
-        for part in (path, *root.parts[:-1]):
+        for part_index, part in enumerate((*path.parts, *root.parts[:-1])):
             directory = os.open(
                 part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory
             )
             stack.callback(os.close, directory)
+            if (
+                identity is not None
+                and part_index == len(path.parts) - 1
+                and not os.path.samestat(os.fstat(directory), identity)
+            ):
+                raise OSError("Worktree changed during archive cleanup")
         shutil.rmtree(root.name, dir_fd=directory)
 
 
@@ -124,6 +130,47 @@ def _cleanup_candidates(config, path, status, index):
     return retain, safe
 
 
+def _registered_git_dir(repo, expected):
+    git_file = expected / ".git"
+    if not git_file.is_file() or git_file.is_symlink():
+        return None
+    top = Path(os.fsdecode(_git(expected, "rev-parse", "--show-toplevel").rstrip(b"\n")))
+    common_dir = _git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if (
+        top.resolve() != expected
+        or _git(expected, "rev-parse", "--path-format=absolute", "--git-common-dir") != common_dir
+    ):
+        return None
+    git_dir = Path(os.fsdecode(_git(expected, "rev-parse", "--absolute-git-dir").rstrip(b"\n")))
+    registered = Path(os.fsdecode((git_dir / "gitdir").read_bytes().rstrip(b"\n")))
+    worktrees = Path(os.fsdecode(common_dir.rstrip(b"\n"))).resolve() / "worktrees"
+    if (
+        git_dir.resolve().parent != worktrees
+        or (git_dir / registered).resolve() != expected / ".git"
+    ):
+        return None
+    return git_dir
+
+
+def _inspect_checkout(config, path):
+    index = _git(path, "ls-files", "-v", "-z").split(b"\0")
+    if any(entry[:1] == b"S" or entry[:1].islower() for entry in index):
+        return None
+    status = _git(
+        path,
+        "-c",
+        "core.fsmonitor=false",
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--no-renames",
+        "--ignore-submodules=none",
+        "--untracked-files=all",
+        "--ignored=matching",
+    )
+    return _cleanup_candidates(config, path, status, index)
+
+
 def reclaim_worktree(config, session):
     """Return a warning when the original checkout needs to be retained."""
     path = Path(session["path"])
@@ -143,41 +190,13 @@ def reclaim_worktree(config, session):
             expected, Path("/proc/self/mountinfo").read_bytes()
         ):
             return "Worktree retained because it contains a mount point."
-        git_file = path / ".git"
-        if not git_file.is_file() or git_file.is_symlink():
-            return "Worktree retained because its Git registration could not be verified."
-        top = Path(os.fsdecode(_git(path, "rev-parse", "--show-toplevel").rstrip(b"\n")))
-        common_dir = _git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
-        if (
-            top.resolve() != expected
-            or _git(path, "rev-parse", "--path-format=absolute", "--git-common-dir") != common_dir
-        ):
-            return "Worktree retained because its Git registration could not be verified."
-        git_dir = Path(os.fsdecode(_git(path, "rev-parse", "--absolute-git-dir").rstrip(b"\n")))
-        registered = Path(os.fsdecode((git_dir / "gitdir").read_bytes().rstrip(b"\n")))
-        worktrees = Path(os.fsdecode(common_dir.rstrip(b"\n"))).resolve() / "worktrees"
-        if (
-            git_dir.resolve().parent != worktrees
-            or (git_dir / registered).resolve() != expected / ".git"
-        ):
+        if _registered_git_dir(repo, expected) is None:
             return "Worktree retained because its Git registration could not be verified."
         # Git's non-force removal can delete ignored content on its own.
-        index = _git(path, "ls-files", "-v", "-z").split(b"\0")
-        if any(entry[:1] == b"S" or entry[:1].islower() for entry in index):
+        cleanup = _inspect_checkout(config, path)
+        if cleanup is None:
             return "Worktree retained because its Git index hides local changes."
-        status = _git(
-            path,
-            "-c",
-            "core.fsmonitor=false",
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--no-renames",
-            "--ignore-submodules=none",
-            "--untracked-files=all",
-            "--ignored=matching",
-        )
-        retain, caches = _cleanup_candidates(config, path, status, index)
+        retain, caches = cleanup
         if retain:
             warning = "Worktree retained because it contains local changes or files."
             removed = 0

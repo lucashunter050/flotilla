@@ -23,6 +23,7 @@ class Config:
     headless_reserve_bytes: int = 1024**3
     headless_reserve_inodes: int = 4096
     archive_env_source: Path | None = None
+    archive_claude_subagent_caches: bool = False
     archive_cache_dirs: list[str] = field(default_factory=list)
     server_url: str = ""
     server_host: str = "127.0.0.1"
@@ -100,6 +101,8 @@ class Config:
             raise ValueError(
                 "engine_permission_policy must be read-only, workspace-write or external-sandbox"
             )
+        if not isinstance(cfg.archive_claude_subagent_caches, bool):
+            raise TypeError("archive_claude_subagent_caches must be a boolean")
         if not isinstance(cfg.archive_cache_dirs, list) or any(
             not isinstance(name, str)
             or not re.fullmatch(r"[a-zA-Z0-9_.-]+", name)

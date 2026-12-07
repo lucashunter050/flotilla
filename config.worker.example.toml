@@ -9,6 +9,9 @@ workspace_root = "/data/workspaces"
 state_dir = "/data/state"
 headless_reserve_bytes = 1073741824
 headless_reserve_inodes = 4096
+# Optional cache reclamation on a dedicated Linux worker.
+# archive_cache_dirs = ["node_modules", ".venv"]
+# archive_claude_subagent_caches = true
 engine = "codex"
 claude_binary = "/usr/local/bin/claude"
 codex_binary = "/usr/local/bin/codex"

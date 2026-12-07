@@ -12,6 +12,7 @@ from ..runtime import RUNTIME_VERSION, Unsupported
 from ..runtime_log import CursorExpired, EventLog
 from .archive import reclaim_worktree
 from .checkout import git_common_dir, prepared_worktree
+from .claude_archive import reclaim_claude_subagent_caches
 from .disk import DiskReserve
 from .engines import CLAUDE_EFFORTS
 from .execution import TERMINAL_JOB_STATES, Execution
@@ -535,11 +536,12 @@ class HeadlessRuntime(Execution):
             prior = self.store.command(command_id, "close_session", arguments)
             if prior is not None:
                 return prior
-            warning = (
-                "Worktree retained because the agent is still stopping."
-                if worker and worker.is_alive()
-                else reclaim_worktree(self.config, session)
-            )
+            if worker and worker.is_alive():
+                warning = "Worktree retained because the agent is still stopping."
+            else:
+                parent_warning = reclaim_worktree(self.config, session)
+                child_summary = reclaim_claude_subagent_caches(self.config, session)
+                warning = " ".join(filter(None, (parent_warning, child_summary)))
             value = {"session_id": session_id, "state": "archived"}
             if warning:
                 value["warning"] = warning

@@ -3,14 +3,12 @@
 import errno
 import json
 import logging
-import os
-import re
 import sqlite3
 import subprocess
 import threading
 import time
-from pathlib import Path
 
+from .claude_archive import project_directory
 from .claude_stream import ClaudeStream
 from .codex_images import attach_images, generated_image
 from .codex_server import CodexServer, text_input
@@ -184,11 +182,8 @@ class Execution:
                 is_codex = session["engine"] == "codex"
                 fresh_transcript = None
                 if not is_codex and first and session["native_id"]:
-                    config_dir = Path(
-                        os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude"
-                    )
-                    project = re.sub(r"[^a-zA-Z0-9-]", "-", session["path"])
-                    transcript = config_dir / "projects" / project / f"{session['native_id']}.jsonl"
+                    project = project_directory(session["path"])
+                    transcript = project / f"{session['native_id']}.jsonl"
                     if not transcript.exists():
                         fresh_transcript = transcript
                 try:
