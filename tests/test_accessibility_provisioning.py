@@ -36,7 +36,9 @@ def config(tmp_path):
                 local_id TEXT, project_id TEXT, workspace_path TEXT, active_session_id TEXT,
                 state TEXT, hosting_server_url TEXT
             );
-            CREATE TABLE sessions (id TEXT, workspace_id TEXT, status TEXT, closed_at TEXT);
+            CREATE TABLE sessions (
+                id TEXT, workspace_id TEXT, status TEXT, closed_at TEXT, is_hidden INTEGER DEFAULT 0
+            );
             CREATE TABLE session_messages (id TEXT, session_id TEXT, role TEXT);
             CREATE TABLE session_messages_outbox (message_id TEXT, session_id TEXT);
             CREATE TABLE attachments (session_id TEXT, is_draft INTEGER);
@@ -46,7 +48,9 @@ def config(tmp_path):
     return config
 
 
-def workspace(config, marker, wid="workspace", *, project="project", parent=None, symlink=None):
+def workspace(
+    config, marker, wid="workspace", *, project="project", parent=None, symlink=None, active=True
+):
     root = parent or config.workspace_root
     path = root / wid
     attachment = path / ".context" / "attachments" / "random" / MARKER_NAME
@@ -59,9 +63,11 @@ def workspace(config, marker, wid="workspace", *, project="project", parent=None
     write(
         config,
         "INSERT INTO workspaces VALUES (?, ?, ?, ?, 'ready', NULL)",
-        (wid, project, str(path), sid),
+        (wid, project, str(path), sid if active else None),
     )
-    write(config, "INSERT INTO sessions VALUES (?, ?, 'idle', NULL)", (sid, wid))
+    write(
+        config, "INSERT INTO sessions (id, workspace_id, status) VALUES (?, ?, 'idle')", (sid, wid)
+    )
     return {"workspace_id": wid, "session_id": sid}
 
 
@@ -77,7 +83,8 @@ def decode(url):
     return marker
 
 
-def test_uncertain_open_is_reconciled_after_restart_without_second_open(config):
+@pytest.mark.parametrize("active", [True, False])
+def test_uncertain_open_is_reconciled_after_restart_without_second_open(config, active):
     opens = []
 
     def open_url(url):
@@ -88,7 +95,7 @@ def test_uncertain_open_is_reconciled_after_restart_without_second_open(config):
     with pytest.raises(AccessibilityUnconfirmed, match="creation"):
         first.create("command-that-must-not-leak")
     assert len(opens) == 1
-    expected = workspace(config, opens[0])
+    expected = workspace(config, opens[0], active=active)
     restarted = AccessibilityProvisioning(config, open_url=open_url, receipt_timeout=0)
     assert restarted.create("command-that-must-not-leak") == expected
     assert restarted.create("command-that-must-not-leak") == expected
@@ -153,10 +160,61 @@ class Composer:
         raise RuntimeError("AX reply lost")
 
 
-def test_removal_is_exact_and_reconciles_without_second_press(config):
+@pytest.mark.parametrize(
+    "change",
+    [
+        "INSERT INTO sessions (id, workspace_id, status) VALUES ('other', 'workspace', 'idle')",
+        "UPDATE workspaces SET active_session_id='other'",
+        "UPDATE sessions SET closed_at='closed'",
+        "UPDATE sessions SET is_hidden=1",
+        "UPDATE sessions SET status='working'",
+    ],
+)
+def test_rejects_ineligible_initial_session_with_unset_pointer(config, change):
+    def open_url(url):
+        workspace(config, decode(url), active=False)
+        write(config, change)
+
+    adapter = AccessibilityProvisioning(config, open_url=open_url, receipt_timeout=0)
+    with pytest.raises(AccessibilityUnconfirmed, match="creation"):
+        adapter.create("command")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "INSERT INTO sessions (id, workspace_id, status) VALUES ('other', 'workspace', 'idle')",
+        "UPDATE workspaces SET active_session_id='other'",
+        "UPDATE sessions SET closed_at='closed'",
+    ],
+)
+def test_revalidates_initial_session_before_removing_plan(config, change):
+    class ChangingComposer(Composer):
+        def provision_view(self, *target):
+            write(config, change)
+            return super().provision_view(*target)
+
+    ax = ChangingComposer()
+    adapter = AccessibilityProvisioning(
+        config,
+        ax=ax,
+        open_url=lambda url: workspace(config, decode(url), active=False),
+        receipt_timeout=0,
+    )
+    receipt = adapter.create("command")
+    with pytest.raises(AccessibilityRejected, match="pristine"):
+        adapter.prepare_first_delivery(**receipt)
+    assert ax.presses == 0
+
+
+@pytest.mark.parametrize("active", [True, False])
+def test_removal_is_exact_and_reconciles_without_second_press(config, active):
     ax = Composer()
     adapter = AccessibilityProvisioning(
-        config, ax=ax, open_url=lambda url: workspace(config, decode(url)), receipt_timeout=0
+        config,
+        ax=ax,
+        open_url=lambda url: workspace(config, decode(url), active=active),
+        receipt_timeout=0,
     )
     adapter.prepare_first_delivery("legacy", "legacy-chat")
     receipt = adapter.create("command")

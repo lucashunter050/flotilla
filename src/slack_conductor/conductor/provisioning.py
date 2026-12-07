@@ -135,13 +135,30 @@ class AccessibilityProvisioning:
 
     def _workspaces(self, repo):
         return self.db.query(
-            "SELECT w.local_id AS id,w.project_id,w.workspace_path,w.active_session_id "
+            "SELECT w.local_id AS id,w.workspace_path "
             "FROM workspaces w JOIN project_repositories p ON p.project_id=w.project_id "
             "WHERE p.repository_id=? AND w.state='ready' AND w.workspace_path IS NOT NULL "
             "AND (w.hosting_server_url IS NULL OR w.hosting_server_url IN ('','/')) "
             "AND (SELECT count(*) FROM project_repositories WHERE project_id=w.project_id)=1",
             (repo,),
         )
+
+    def _initial_session(self, wid):
+        sessions = self.db.query(
+            "SELECT s.*,w.active_session_id FROM sessions s "
+            "JOIN workspaces w ON w.local_id=s.workspace_id "
+            "WHERE s.workspace_id=? AND s.closed_at IS NULL LIMIT 2",
+            (wid,),
+        )
+        if len(sessions) != 1:
+            return None
+        session = sessions[0]
+        active = session["active_session_id"]
+        if active == session["id"]:
+            return session
+        if active is None and session["status"] == "idle" and not session.get("is_hidden"):
+            return session
+        return None
 
     def _markers(self, workspace, marker):
         path = Path(workspace["workspace_path"])
@@ -212,12 +229,10 @@ class AccessibilityProvisioning:
                 raise AccessibilityUnconfirmed("More than one workspace marker matches the command")
             if matches:
                 workspace, folder = matches[0]
-                wid, sid = workspace["id"], workspace["active_session_id"]
-                sessions = self.db.query(
-                    "SELECT id FROM sessions WHERE workspace_id=? AND closed_at IS NULL LIMIT 2",
-                    (wid,),
-                )
-                if sid and [row["id"] for row in sessions] == [sid]:
+                wid = workspace["id"]
+                session = self._initial_session(wid)
+                if session is not None:
+                    sid = session["id"]
                     with self._journal() as conn:
                         try:
                             conn.execute(
@@ -254,15 +269,15 @@ class AccessibilityProvisioning:
         wid, sid = attempt["workspace_id"], attempt["session_id"]
         workspace = self.db.workspace(wid)
         path = Path(workspace.get("workspace_path") or ".")
-        session = self.db.session(sid)
+        session = self._initial_session(wid)
         if (
             workspace.get("repository_id") != attempt["repository_id"]
             or path.parent != self.root
             or workspace["state"] != "ready"
             or workspace.get("hosting_server_url") not in (None, "", "/")
-            or workspace["active_session_id"] != sid
-            or session["workspace_id"] != wid
-            or session.get("closed_at")
+            or session is None
+            or session["id"] != sid
+            or session.get("is_hidden")
             or session["status"] != "idle"
             or session.get("queue_paused_at")
             or self.db.has_user_messages(sid)
