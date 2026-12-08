@@ -10,6 +10,7 @@ from pathlib import Path
 
 from . import cli_output
 from .cli_config import CLIError, discover_root, init_config, load_config, validate_config
+from .protocol import HEADLESS_ENGINES
 
 
 class Parser(argparse.ArgumentParser):
@@ -57,7 +58,7 @@ def _parser():
                 child.add_argument("--repo", type=Path, help="repository (defaults to cwd)")
                 child.add_argument("--workspace-root", type=Path)
                 child.add_argument("--state-dir", type=Path)
-                child.add_argument("--engine", choices=("claude", "codex"))
+                child.add_argument("--engine", choices=HEADLESS_ENGINES)
                 child.add_argument(
                     "--engine-permission-policy",
                     choices=("read-only", "workspace-write", "external-sandbox"),
@@ -77,7 +78,7 @@ def _parser():
     new.add_argument("prompt")
     new.add_argument("--repo", type=Path)
     new.add_argument("--command-id")
-    new.add_argument("--engine", choices=("claude", "codex"), help="engine on a headless worker")
+    new.add_argument("--engine", choices=HEADLESS_ENGINES, help="engine on a headless worker")
     new.add_argument("--model", help="model ID for this session")
     _send_mode(new)
     send = actions.add_parser("send")

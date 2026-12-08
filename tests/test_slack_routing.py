@@ -821,6 +821,11 @@ def test_first_headless_prompt_uses_client_settings(
     ("selectors", "engine", "model"),
     [
         ("[sol][codex]", "codex", "gpt-6.2-sol"),
+        ("[agy][hydrogen]", "agy", "gemini-4-hydrogen-medium"),
+        ("[neon]", "agy", "gemini-4-neon-medium"),
+        ("[carbon]", "agy", "gemini-4-carbon-medium"),
+        ("[argon]", "agy", "gemini-4-argon-medium"),
+        ("[model:gemini-4-argon-high]", "agy", "gemini-4-argon-high"),
         ("[astra]", "codex", "gpt-6.2-astra"),
         ("[claude][opus]", "claude", "claude-opus-5-5[1m]"),
         ("[sonnet]", "claude", "claude-sonnet-5-5[1m]"),

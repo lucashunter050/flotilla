@@ -4,7 +4,7 @@
 
 Mention **@flotilla** in Slack or send it a DM to start an agent in your configured repository. In a channel, mention **@flotilla** on each follow-up to continue the thread’s session. Flotilla edits its status message as the agent works and delivers the answer and files in that thread.
 
-With the Conductor client, the agent runs on your Mac. With a headless client, it runs Claude or Codex in its configured repository on a cloud machine. Flotilla routes each new Slack thread to the first summoner’s default or named profile. Sessions are multiplayer: registered teammates can prompt the same agent. Its owner controls approvals, interruption and session replacement.
+With the Conductor client, the agent runs on your Mac. With a headless client, it runs Claude, Codex, or Antigravity in its configured repository on a cloud machine. Flotilla routes each new Slack thread to the first summoner’s default or named profile. Sessions are multiplayer: registered teammates can prompt the same agent. Its owner controls approvals, interruption and session replacement.
 
 ## Install
 
@@ -32,7 +32,7 @@ Invite **Flotilla** to the channel and mention it in a message.
 
 For new Mac sessions, the built-in model and effort defaults are Fable 5.2 and high. A follow-up while the agent is working goes into its running turn; `[queue]` waits and starts a separate turn afterward. An idle agent starts either kind immediately. Model tokens include `[fable]` → Fable 5.2, `[haiku]` → Haiku 5.5 (1M), `[opus]` → Opus 5.5, `[astra]` → GPT-6.2 Astra, `[sol]` → GPT-6.2 Sol, `[terra]` → GPT-6.1 Terra, `[luna]` → GPT-6 Luna, `[sonnet]` → Sonnet 5.5, and `[alpha]` → OpenCode Zen's Union Alpha Free. Fable 5.2 supports `[fast]` and effort through `[ultracode]`; Haiku 5.5 supports effort through `[max]` and standard speed. Alpha uses Conductor's OpenCode integration through ACP, independent of picker favorites; effort uses the provider default and fast mode is unavailable. A `[models]` table in the server’s `config.toml` overrides the built-in Mac aliases. Model selection applies when a session starts; use `[new][fable]` or `[new][haiku]` to select the new models from an existing thread. Explicit Fable 5.1 and Haiku 4.5 labels remain supported for existing sessions and custom aliases.
 
-The same model tokens work on headless profiles, except for `[alpha]`, which requires Conductor. Start a GPT-6.2 Sol session with `[profile:daytona][sol]` or an Opus 5.5 session with `[profile:daytona][opus]`. Choose the default repo and model in the [client configuration](docs/connect-client.md#configure-a-client). Older queue-only workers automatically queue untagged Slack messages.
+The same model tokens work on headless profiles, except for `[alpha]`, which requires Conductor. Start a GPT-6.2 Sol session with `[profile:daytona][sol]` or an Opus 5.5 session with `[profile:daytona][opus]`. Choose the default repo and model in the [client configuration](docs/connect-client.md#configure-a-client). On an Antigravity-enabled profile, use `[hydrogen]`, `[neon]`, `[carbon]`, or `[argon]` for the corresponding Gemini 4 model at medium effort. Antigravity sessions queue incoming prompts. Older queue-only workers automatically queue untagged Slack messages.
 
 The prompt encourages agents to @mention people they address directly or need action from, using real Slack user IDs from the thread or Slack tools. The relevant person may be someone other than the dispatcher.
 
@@ -40,7 +40,7 @@ The tokens must lead the prompt, after an optional bot mention. Model, effort, a
 
 If Conductor cannot save a checkpoint during `[close]`, the workspace stays open. After checking the worktree, send a new `[close]` to retry the safe archive.
 
-On Conductor 0.100, the Mac client can send through the desktop composer using macOS Accessibility. Each Slack thread stays bound to its native Conductor chat. Earlier builds can use the native dispatcher. Headless workers use the Claude and Codex CLIs directly. [Mac setup](docs/connect-client.md#pair-a-mac)
+On Conductor 0.100, the Mac client can send through the desktop composer using macOS Accessibility. Each Slack thread stays bound to its native Conductor chat. Earlier builds can use the native dispatcher. Headless workers use the Claude, Codex, and Antigravity CLIs directly. [Mac setup](docs/connect-client.md#pair-a-mac)
 
 ## Recovery and diagnostics
 

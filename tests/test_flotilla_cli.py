@@ -5,6 +5,8 @@ import subprocess
 from pathlib import Path
 from unittest.mock import Mock
 
+import pytest
+
 from slack_conductor import cli, cli_config, cli_sessions
 from slack_conductor.config import Config
 
@@ -144,7 +146,10 @@ def test_session_tail_uses_cursor(monkeypatch):
     assert list(cli_sessions.tail(Config(), "owned", after=7)) == [{"type": "text", "cursor": 8}]
 
 
-def test_cli_engine_override_uses_the_selected_engines_defaults(monkeypatch, tmp_path):
+@pytest.mark.parametrize("engine, mode", [("codex", "steer"), ("agy", "queue")])
+def test_cli_engine_override_uses_the_selected_engines_defaults(
+    monkeypatch, tmp_path, engine, mode
+):
     runtime = Mock()
     runtime.create.return_value = {"session_id": "session"}
     monkeypatch.setattr(cli_sessions, "runtime_for_cli", lambda config: runtime)
@@ -157,11 +162,14 @@ def test_cli_engine_override_uses_the_selected_engines_defaults(monkeypatch, tmp
         send_mode="steer",
     )
 
-    cli_sessions.new_session(config, "inspect", engine="codex")
+    cli_sessions.new_session(config, "inspect", engine=engine)
 
     spec = runtime.create.call_args.args[1]
-    assert (spec["engine"], spec["model"], spec["effort"]) == ("codex", None, None)
-    assert runtime.submit.call_args.args[-1] == {"send_mode": "steer"}
+    assert (spec["engine"], spec["model"], spec["effort"]) == (engine, None, None)
+    assert runtime.submit.call_args.args[-1] == {"send_mode": mode}
+    runtime.describe.return_value = {"engine": engine}
+    cli_sessions.send(config, "session", "follow-up")
+    assert runtime.submit.call_args.args[-1] == {"send_mode": mode}
 
 
 def test_send_retry_reuses_message_and_run_ids(monkeypatch):

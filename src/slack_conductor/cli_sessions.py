@@ -46,7 +46,11 @@ def show_session(config, session_id):
     return _client(config).describe(session_id)
 
 
-def _options(config, send_mode=None):
+def _options(config, send_mode=None, *, engine=None):
+    if engine == "agy":
+        if send_mode == "steer":
+            raise CLIError("Antigravity turns support queue delivery", "unsupported_capability")
+        return {"send_mode": "queue"}
     return {"send_mode": send_mode or config.send_mode}
 
 
@@ -77,6 +81,7 @@ def new_session(
             "effort": config.engine_effort if use_defaults else None,
             "permission_policy": config.engine_permission_policy,
         }
+    options = _options(config, send_mode, engine=spec.get("engine"))
     created = runtime.create(
         create_id,
         spec,
@@ -88,14 +93,14 @@ def new_session(
         _derived(create_id, "message"),
         _derived(create_id, "run"),
         prompt,
-        _options(config, send_mode),
+        options,
     )
     return {**created, "delivery": sent}
 
 
 def send(config, session_id, prompt, send_mode=None, command_id=None):
     runtime = _client(config)
-    runtime.describe(session_id)
+    session = runtime.describe(session_id)
     submit_id = command_id or _id()
     sent = runtime.submit(
         submit_id,
@@ -103,7 +108,7 @@ def send(config, session_id, prompt, send_mode=None, command_id=None):
         _derived(submit_id, "message"),
         _derived(submit_id, "run"),
         prompt,
-        _options(config, send_mode),
+        _options(config, send_mode, engine=session.get("engine")),
     )
     return {"session_id": session_id, "delivery": sent}
 

@@ -2,7 +2,7 @@ import html
 import re
 
 EFFORTS = {"low", "medium", "high", "xhigh", "max", "ultracode"}
-HEADLESS_ENGINES = {"claude", "codex"}
+HEADLESS_ENGINES = ("claude", "codex", "agy")
 HEADLESS_ALIASES = {
     "opus": ("claude", "claude-opus-5-5[1m]"),
     "sonnet": ("claude", "claude-sonnet-5-5[1m]"),
@@ -12,6 +12,10 @@ HEADLESS_ALIASES = {
     "terra": ("codex", "gpt-6.1-terra"),
     "sol": ("codex", "gpt-6.2-sol"),
     "astra": ("codex", "gpt-6.2-astra"),
+    "hydrogen": ("agy", "gemini-4-hydrogen-medium"),
+    "neon": ("agy", "gemini-4-neon-medium"),
+    "carbon": ("agy", "gemini-4-carbon-medium"),
+    "argon": ("agy", "gemini-4-argon-medium"),
 }
 
 
@@ -25,7 +29,9 @@ def headless_model(token):
         return "claude", model
     if re.fullmatch(r"(?:gpt-[0-9]|o[1-9])[a-z0-9.-]*", model):
         return "codex", model
-    raise ValueError("Use [model:<native model ID>] with a Claude or Codex model ID.")
+    if re.fullmatch(r"gemini-[a-z0-9][a-z0-9.-]*", model):
+        return "agy", model
+    raise ValueError("Use [model:<native model ID>] with a Claude, Codex or Antigravity model ID.")
 
 
 def profile_selector(text, bot_id):
