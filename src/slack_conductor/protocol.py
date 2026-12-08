@@ -15,7 +15,7 @@ HEADLESS_ALIASES = {
     "hydrogen": ("agy", "gemini-4-hydrogen-medium"),
     "neon": ("agy", "gemini-4-neon-medium"),
     "carbon": ("agy", "gemini-4-carbon-medium"),
-    "argon": ("agy", "gemini-4-argon-medium"),
+    "argon": ("agy", "gemini-pro-orchestrator-argon"),
 }
 
 

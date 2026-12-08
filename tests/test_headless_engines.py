@@ -118,3 +118,25 @@ def test_codex_image_links_preserve_caption_and_exclude_other_files(tmp_path, mo
     for path in (outside, folder / "link.png"):
         assert generated_image({"savedPath": str(path)}, "thread") is None
     assert generated_image({"savedPath": str(cover)}, "../thread") is None
+
+
+def test_agy_reports_native_authentication_failure():
+    native_id, event = decode(
+        "agy",
+        json.dumps(
+            {
+                "event": "result",
+                "result": {
+                    "conversation_id": "",
+                    "status": "ERROR",
+                    "error": "authentication failed or timed out",
+                },
+            }
+        ),
+    )
+    assert native_id is None
+    assert event == {
+        "kind": "result",
+        "error": True,
+        "text": "Antigravity requires the worker to sign in.",
+    }

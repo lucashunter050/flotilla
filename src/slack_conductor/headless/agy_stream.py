@@ -76,9 +76,10 @@ def decode(source):
         detail = "Antigravity did not complete the turn."
         error = payload.get("error")
         if isinstance(error, str):
-            if "invalid model selection" in error.lower():
+            message = error.strip().lower()
+            if "invalid model selection" in message:
                 detail = "Antigravity model is unavailable. Choose a model from agy models."
-            elif "authentication required" in error.lower():
+            elif message in {"authentication required", "authentication failed or timed out"}:
                 detail = "Antigravity requires the worker to sign in."
         return native_id, {"kind": "result", "error": True, "text": detail}
     return None, None

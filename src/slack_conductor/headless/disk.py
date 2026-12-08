@@ -60,6 +60,8 @@ class DiskReserve:
         worktree = Path(session["path"])
         if session["engine"] == "claude":
             engine_home = os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude"
+        elif session["engine"] == "agy":
+            engine_home = Path.home() / ".gemini" / "antigravity-cli"
         else:
             engine_home = os.environ.get("CODEX_HOME") or Path.home() / ".codex"
         tmp = os.environ.get("TMPDIR") or "/tmp"

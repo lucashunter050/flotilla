@@ -37,7 +37,7 @@ Run this Codex example in a dedicated, isolated Daytona worker with the reposito
 
 An isolated Linux worker with `FLOTILLA_ISOLATED_WORKER=1` and `engine_permission_policy = "external-sandbox"` can also run Antigravity. Install `agy`, authenticate it as the worker user, and configure `agy_binary` if the executable is outside the service's PATH. Set `engine = "agy"` to make it the default. Flotilla relies on the isolated worker as the permission boundary and enables unattended tool execution inside it.
 
-Select a model with `[hydrogen]`, `[neon]`, `[carbon]`, `[argon]`, or an explicit `[model:gemini-4-hydrogen-high]` prefix. The short aliases select medium effort. Run `agy models` as the worker user to list available IDs. Flotilla queues prompts and resumes each native conversation by its saved ID. Run `flotilla session new --engine agy --model gemini-4-hydrogen-medium "Inspect this repository"` to start a session from the worker CLI. See the [Antigravity headless documentation](https://antigravity.google/docs/cli/headless/).
+Select a model with `[hydrogen]`, `[neon]`, `[carbon]`, `[argon]`, or an explicit `[model:gemini-4-hydrogen-high]` prefix. Hydrogen, Neon, and Carbon select medium effort. Argon selects `gemini-pro-orchestrator-argon`. Run `agy models` as the worker user to list available IDs. Flotilla queues prompts and resumes each native conversation by its saved ID. Run `flotilla session new --engine agy --model gemini-4-hydrogen-medium "Inspect this repository"` to start a session from the worker CLI. See the [Antigravity headless documentation](https://antigravity.google/docs/cli/headless/).
 
 ```sh
 uv run flotilla --root /data/config client connect wss://YOUR-SERVER \
