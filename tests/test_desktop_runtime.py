@@ -1,5 +1,6 @@
+import sqlite3
 import sys
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -78,6 +79,29 @@ def test_sidebar_requires_matching_live_rest_and_durable_session_state():
     assert activity.snapshot(row)["status"] == "waiting"
     generation.return_value = None
     assert activity.snapshot(row)["status"] == "reconnecting"
+
+
+def test_session_inventory_only_reads_live_activity_for_open_workspaces(tmp_path):
+    config = Config(state_dir=tmp_path, conductor_db=tmp_path / "conductor.db")
+    with closing(sqlite3.connect(config.conductor_db)) as db, db:
+        db.executescript("""
+            CREATE TABLE workspaces (local_id TEXT, state TEXT);
+            CREATE TABLE sessions (id TEXT, workspace_id TEXT, status TEXT);
+            INSERT INTO workspaces VALUES ('w1', 'archived'), ('w2', 'ready');
+            INSERT INTO sessions VALUES ('s1', 'w1', 'idle'), ('s2', 'w2', 'idle');
+        """)
+    activity = Mock()
+    activity.snapshot.side_effect = lambda row, **kwargs: row | {"status": "working"}
+    native = SimpleNamespace(db=DesktopDB(config.conductor_db, None, activity))
+    runtime = DesktopRuntime(config, native)
+    runtime.bind({"s1": "w1", "s2": "w2"})
+
+    inventory = {item["session_id"]: item for item in runtime.sessions()}
+
+    assert (inventory["s1"]["state"], inventory["s1"]["activity"]) == ("archived", "idle")
+    assert (inventory["s2"]["state"], inventory["s2"]["activity"]) == ("ready", "working")
+    assert activity.snapshot.call_count == 1
+    assert activity.snapshot.call_args.args[0]["id"] == "s2"
 
 
 def test_busy_queue_retries_without_touching_the_composer(tmp_path, monkeypatch):

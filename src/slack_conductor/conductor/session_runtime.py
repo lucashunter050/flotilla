@@ -91,16 +91,26 @@ class ConductorRuntime:
 
     def sessions(self):
         values = []
-        for sid in self.receipts.bindings():
+        for sid, wid in self.receipts.bindings().items():
             try:
-                values.append(self.describe(sid))
+                values.append(self._describe(sid, wid, inventory=True))
             except RuntimeError:
                 continue
         return values
 
     def describe(self, session_id):
-        wid = self._workspace(session_id)
-        workspace, session = self.native.db.workspace(wid), self.native.db.session(session_id)
+        return self._describe(session_id, self._workspace(session_id))
+
+    def _inventory_session(self, session_id, workspace):
+        return self.native.db.session(session_id)
+
+    def _describe(self, session_id, wid, *, inventory=False):
+        workspace = self.native.db.workspace(wid)
+        session = (
+            self._inventory_session(session_id, workspace)
+            if inventory
+            else self.native.db.session(session_id)
+        )
         value = {
             "session_id": session_id,
             "workspace_id": wid,

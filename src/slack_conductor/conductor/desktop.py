@@ -239,6 +239,12 @@ class Desktop:
 
 
 class DesktopRuntime(ConductorRuntime):
+    def _inventory_session(self, session_id, workspace):
+        if workspace["state"] == "archived":
+            # Archived workspaces cannot have live activity in the sidebar.
+            return ConductorDB.session(self.native.db, session_id)
+        return super()._inventory_session(session_id, workspace)
+
     def _receipt_wait_reason(self, wid, sid, prompt):
         return self.native.delivery.wait_reason(wid, sid, prompt)
 
