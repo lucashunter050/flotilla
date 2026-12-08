@@ -10,6 +10,8 @@ from pathlib import Path
 from ..remote_files import AssetSource
 from ..runtime import RUNTIME_VERSION, Unsupported
 from ..runtime_log import CursorExpired, EventLog
+from .agy_stream import AGY_EFFORTS
+from .agy_stream import require_policy as require_agy_policy
 from .archive import reclaim_worktree
 from .checkout import git_common_dir, prepared_worktree
 from .claude_archive import reclaim_claude_subagent_caches
@@ -248,6 +250,16 @@ class HeadlessRuntime(Execution):
         return {"id": workspace_id, "state": row["state"], "workspace_path": row["path"]}
 
     def probe(self):
+        engines = ["claude", "codex"]
+        try:
+            require_agy_policy(
+                self.config.engine_permission_policy, self.config.engine_permission_policy
+            )
+        except (Unsupported, ValueError):
+            pass
+        else:
+            if shutil.which(self.config.agy_binary):
+                engines.append("agy")
         return {
             "version": RUNTIME_VERSION,
             "adapter": "headless",
@@ -266,14 +278,16 @@ class HeadlessRuntime(Execution):
             },
             "configuration_policy": "session_start_fixed",
             "configuration": {
-                "engines": ["claude", "codex"],
+                "engines": engines,
                 "default_engine": self.config.engine,
                 "default_send_mode": getattr(self.config, "send_mode", "queue"),
                 "engine_capabilities": {
-                    "claude": {"queue": True, "steer": True},
-                    "codex": {"queue": True, "steer": True},
+                    engine: {"queue": True, "steer": engine != "agy"} for engine in engines
                 },
-                "engine_efforts": {"claude": list(CLAUDE_EFFORTS)},
+                "engine_efforts": {
+                    "claude": list(CLAUDE_EFFORTS),
+                    **({"agy": list(AGY_EFFORTS)} if "agy" in engines else {}),
+                },
                 "permission_policy": ["read-only", "workspace-write", "external-sandbox"],
             },
         }
@@ -296,7 +310,7 @@ class HeadlessRuntime(Execution):
             "workspace_id": row["workspace_id"],
             "adapter": "headless",
             "engine": row["engine"],
-            "capabilities": {"queue": True, "steer": True},
+            "capabilities": {"queue": True, "steer": row["engine"] != "agy"},
             "native_id": row["native_id"],
             "state": row["state"],
             "activity": row["activity"],
@@ -313,12 +327,14 @@ class HeadlessRuntime(Execution):
         if repo != Path(self.config.repo).expanduser().resolve():
             raise ValueError("Repository must match configured repository")
         engine = spec.get("engine") or self.config.engine
-        if engine not in {"claude", "codex"}:
-            raise Unsupported("Headless engine must be claude or codex")
+        if engine not in {"claude", "codex", "agy"}:
+            raise Unsupported("Headless engine must be claude, codex or agy")
         if not shutil.which(str(getattr(self.config, engine + "_binary"))):
             raise ValueError(f"The configured {engine} executable is unavailable")
         policy = spec.get("permission_policy") or self.config.engine_permission_policy
         within_policy(policy, self.config.engine_permission_policy)
+        if engine == "agy":
+            require_agy_policy(policy, self.config.engine_permission_policy)
         if spec.get("fast"):
             raise Unsupported("Headless fast mode is unsupported")
         default_model = default_effort = None
@@ -333,6 +349,8 @@ class HeadlessRuntime(Execution):
         }
         if engine == "claude" and effective["effort"] not in (None, *CLAUDE_EFFORTS):
             raise Unsupported("Claude effort must be low, medium, high, xhigh or max")
+        if engine == "agy" and effective["effort"] not in (None, *AGY_EFFORTS):
+            raise Unsupported("Antigravity effort must be low, medium, high, xhigh or max")
         sid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"headless:{command_id}"))
         workspace_id = sid
         native_id = str(uuid.uuid4()) if engine == "claude" else None
@@ -364,6 +382,8 @@ class HeadlessRuntime(Execution):
             mode = "queue"
         if mode not in {"queue", "steer"}:
             raise Unsupported(f"Unsupported delivery mode: {mode}")
+        if mode == "steer" and row["engine"] == "agy":
+            raise Unsupported("Antigravity turns support queue delivery")
         fixed = json.loads(row["spec"])
         for key in ("model", "effort", "permission_policy"):
             if key not in options or (key != "permission_policy" and options[key] in (None, "")):

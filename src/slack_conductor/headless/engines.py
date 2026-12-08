@@ -5,6 +5,7 @@ import re
 
 from ..claude_events import translate
 from ..runtime import Unsupported
+from . import agy_stream
 from .permissions import validate
 
 CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
@@ -16,6 +17,8 @@ def command(config, engine, native_id, *, first=False, spec=None):
     validate(policy)
     model = spec.get("model", getattr(config, "engine_model", None))
     effort = spec.get("effort", getattr(config, "engine_effort", None))
+    if engine == "agy":
+        return agy_stream.command(config, native_id, policy, model, effort)
     if engine == "claude":
         args = [
             str(config.claude_binary),
@@ -61,6 +64,8 @@ def decode(engine, line):
         return None, None
     if not isinstance(source, dict):
         return None, None
+    if engine == "agy":
+        return agy_stream.decode(source)
     kind = source.get("type")
     if engine == "codex":
         if kind == "thread.started":

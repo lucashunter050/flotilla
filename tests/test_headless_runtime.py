@@ -1158,3 +1158,81 @@ def test_successful_checkout_survives_failed_binding_commit(tmp_path, monkeypatc
     path = Path(restarted.describe(created["session_id"])["path"])
     assert (path / "hook-runs").read_text() == "ran\n"
     assert not list(config.state_dir.glob("checkout-*.ready"))
+
+
+def test_agy_streams_and_resumes_after_worker_restart(tmp_path, monkeypatch):
+    config, _ = _fixture(tmp_path, "agy")
+    config.agy_binary = tmp_path / "agy"
+    config.agy_binary.write_text(
+        """#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+assert '--dangerously-skip-permissions' in args
+assert args[args.index('--model') + 1] == 'gemini-4-hydrogen-medium'
+
+def emit(event, **fields):
+    print(json.dumps({'event': event, event: fields}), flush=True)
+
+message = json.loads(sys.stdin.readline())
+assert message['event'] == 'user'
+prompt = message['message']['content']
+assert sys.stdin.readline() == ''
+if prompt == 'first':
+    assert '--conversation' not in args
+else:
+    assert args[args.index('--conversation') + 1] == 'agy-id'
+emit('init', model='gemini-4-hydrogen-medium')
+emit('step_update', conversation_id='agy-id', step_type='user_input')
+emit('step_update', conversation_id='agy-id', step_type='agent_response',
+     step_index=1, text_delta='provisional')
+emit('result', conversation_id='agy-id', status='SUCCESS', response=prompt + ' result')
+"""
+    )
+    config.agy_binary.chmod(0o755)
+
+    runtime = HeadlessRuntime(config)
+    assert "agy" not in runtime.probe()["configuration"]["engines"]
+    with pytest.raises(Unsupported, match="external-sandbox"):
+        runtime.create("unsupported", {})
+    monkeypatch.setattr(
+        "slack_conductor.headless.permissions.sys", SimpleNamespace(platform="linux")
+    )
+    monkeypatch.setenv("FLOTILLA_ISOLATED_WORKER", "1")
+    config.engine_permission_policy = "external-sandbox"
+    config.engine_model = "gemini-4-hydrogen-medium"
+
+    assert runtime.probe()["configuration"]["engine_capabilities"]["agy"] == {
+        "queue": True,
+        "steer": False,
+    }
+    sid = runtime.create("agy-create", {})["session_id"]
+    with pytest.raises(Unsupported, match="queue delivery"):
+        runtime.submit("steer", sid, "message", "run", "no", {"send_mode": "steer"})
+
+    for prompt in ("first", "second"):
+        runtime = HeadlessRuntime(config)
+        runtime.submit(prompt, sid, f"message-{prompt}", f"run-{prompt}", prompt, {})
+        runtime.start({sid: sid})
+        try:
+            _wait(
+                lambda runtime=runtime, prompt=prompt: (
+                    runtime.describe(sid)["activity"] == "idle"
+                    and any(
+                        row["event"].get("text") == f"{prompt} result"
+                        for row in runtime.observe(sid)["events"]
+                    )
+                )
+            )
+            assert runtime.describe(sid)["native_id"] == "agy-id"
+        finally:
+            runtime.shutdown()
+
+    events = [row["event"] for row in runtime.observe(sid)["events"]]
+    assert [event["text"] for event in events if event["kind"] == "text_delta"] == [
+        "provisional",
+        "provisional",
+    ]
+    assert [event["text"] for event in events if event["kind"] == "result"] == [
+        "first result",
+        "second result",
+    ]

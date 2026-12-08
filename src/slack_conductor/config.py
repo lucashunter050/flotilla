@@ -17,6 +17,7 @@ class Config:
     claude_binary: str = "claude"
     client_guidance: dict[str, str] = field(default_factory=dict)
     codex_binary: str = "codex"
+    agy_binary: str = "agy"
     engine_model: str = ""
     engine_effort: str = ""
     engine_permission_policy: str = "read-only"
@@ -95,8 +96,8 @@ class Config:
             value = getattr(cfg, name)
             if type(value) is not int or value < 0:
                 raise ValueError(f"{name} must be a nonnegative integer")
-        if cfg.engine not in {"claude", "codex"}:
-            raise ValueError("engine must be claude or codex")
+        if cfg.engine not in {"claude", "codex", "agy"}:
+            raise ValueError("engine must be claude, codex or agy")
         if cfg.engine_permission_policy not in {"read-only", "workspace-write", "external-sandbox"}:
             raise ValueError(
                 "engine_permission_policy must be read-only, workspace-write or external-sandbox"

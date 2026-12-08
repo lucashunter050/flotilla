@@ -8,6 +8,7 @@ import subprocess
 import threading
 import time
 
+from . import agy_stream
 from .claude_archive import project_directory
 from .claude_stream import ClaudeStream
 from .codex_images import attach_images, generated_image
@@ -158,6 +159,10 @@ class Execution:
         last_output = ""
         last_result = ""
         native_known = False
+        engine = session["engine"]
+        is_codex = engine == "codex"
+        is_claude = engine == "claude"
+        is_agy = engine == "agy"
         recorded_effective = session["effective"]
         try:
             with self._lock:
@@ -174,14 +179,13 @@ class Execution:
                     return
                 args = command(
                     self.config,
-                    session["engine"],
+                    engine,
                     session["native_id"],
                     first=first,
                     spec=json.loads(session["spec"]),
                 )
-                is_codex = session["engine"] == "codex"
                 fresh_transcript = None
-                if not is_codex and first and session["native_id"]:
+                if is_claude and first and session["native_id"]:
                     project = project_directory(session["path"])
                     transcript = project / f"{session['native_id']}.jsonl"
                     if not transcript.exists():
@@ -200,7 +204,7 @@ class Execution:
                 self._processes[sid] = process
                 if is_codex:
                     channel = CodexServer(process)
-                else:
+                elif is_claude:
                     channel = ClaudeStream(
                         process,
                         resume_session=None if first else session["native_id"],
@@ -208,6 +212,8 @@ class Execution:
                     )
             if is_codex:
                 lines = self._codex_lines(channel, session, turn)
+            elif is_agy:
+                lines = agy_stream.lines(process, turn["prompt"])
             else:
                 channel.start(turn["prompt"], turn["message_id"])
                 lines = channel.lines(lambda: callback_deadline)
@@ -219,7 +225,13 @@ class Execution:
                     continue
                 if len(line) > 2_000_000:
                     raise RuntimeError("Headless event exceeded size limit")
-                native_id, event = decode(session["engine"], line)
+                native_id, event = decode(engine, line)
+                if is_agy and event and event["kind"] == "result" and not native_id:
+                    raise RuntimeError(
+                        event["text"]
+                        if event.get("error")
+                        else "Antigravity returned no conversation ID"
+                    )
                 try:
                     native = json.loads(line)
                 except ValueError:
@@ -246,6 +258,9 @@ class Execution:
                         with self._lock:
                             self._reconcile_steers(sid)
                         result_after_notification = False
+                    if is_agy and native.get("event") == "init":
+                        init = native.get("init")
+                        native = init if isinstance(init, dict) else {}
                     message = native.get("message")
                     model = native.get("model") or (
                         message.get("model") if isinstance(message, dict) else None
@@ -274,12 +289,13 @@ class Execution:
                         with self._lock:
                             if self._session(sid)["activity"] == "working":
                                 self._pickup(turn)
-                                self._active_turns[sid] = (
-                                    channel,
-                                    native_id,
-                                    native.get("turn_id"),
-                                    turn,
-                                )
+                                if not is_agy:
+                                    self._active_turns[sid] = (
+                                        channel,
+                                        native_id,
+                                        native.get("turn_id"),
+                                        turn,
+                                    )
                 if event and native_known:
                     kind = event["kind"]
                     job_id = event.get("job_id")
@@ -316,8 +332,10 @@ class Execution:
                             result_after_notification = False
                     final_result = kind == "result" and (not background_seen or needs_attention)
                     if final_result:
+                        if is_agy:
+                            agy_stream.finish(process, event)
                         with self._lock:
-                            if not is_codex:
+                            if is_claude:
                                 channel.finish()
                             self._reconcile_steers(sid)
                             self._active_turns.pop(sid, None)
@@ -392,7 +410,7 @@ class Execution:
             # A launch may have reached the engine before the worker failed.
             with self._lock:
                 self._active_turns.pop(sid, None)
-                if channel and not is_codex:
+                if channel and is_claude:
                     channel.finish()
                 self._reconcile_steers(sid)
             if process is not None:
