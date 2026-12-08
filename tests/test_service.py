@@ -1,4 +1,5 @@
 import importlib.util
+import plistlib
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -48,3 +49,40 @@ def test_client_plist_and_runtime_config_contain_no_slack_credentials(tmp_path):
     assert "/old/token" not in settings
     assert '[models]\nsol = "GPT-6 Sol"' in settings
     assert installer.plist(runtime, tmp_path)["ProgramArguments"][-1] == "client"
+
+
+@pytest.mark.parametrize(
+    ("adapter", "process_type"), [("conductor", "Background"), ("headless", "Interactive")]
+)
+def test_prepare_generates_launchagent_for_runtime(tmp_path, monkeypatch, adapter, process_type):
+    source_root = tmp_path / "source"
+    (source_root / "src").mkdir(parents=True)
+    state = tmp_path / "state"
+    state.mkdir()
+    token = tmp_path / "remote.token"
+    token.write_text("test-token")
+    (tmp_path / "config.toml").write_text(
+        f'runtime_adapter = "{adapter}"\nremote_token_file = "{token}"\n'
+    )
+    engine_dir = tmp_path / "node tools" / "bin"
+    monkeypatch.setenv("PATH", f"{engine_dir}::relative:/usr/bin")
+    monkeypatch.setattr(manager, "_run", lambda *args, **kwargs: None)
+
+    candidate = manager._prepare(
+        tmp_path, source_root, state, state / "runtime", state / "staging", "uv"
+    )
+    launchagent = plistlib.loads(candidate.read_bytes())
+    assert launchagent["ProcessType"] == process_type
+    path = launchagent["EnvironmentVariables"]["PATH"]
+    if adapter == "headless":
+        assert path.split(":") == [
+            str(engine_dir),
+            "/usr/bin",
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/bin",
+            "/usr/sbin",
+            "/sbin",
+        ]
+    else:
+        assert path == "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"

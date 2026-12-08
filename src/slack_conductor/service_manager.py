@@ -46,7 +46,13 @@ def unload(domain):
         time.sleep(0.25)
 
 
-def plist(runtime, state):
+def plist(runtime, state, *, runtime_adapter="conductor"):
+    path = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    headless = runtime_adapter == "headless"
+    if headless:
+        # Engine launchers can depend on tools from the installer's PATH, such as Node.
+        inherited = [entry for entry in os.get_exec_path() if os.path.isabs(entry)]
+        path = os.pathsep.join(dict.fromkeys(inherited + path.split(os.pathsep)))
     return {
         "Label": LABEL,
         "ProgramArguments": [
@@ -62,11 +68,11 @@ def plist(runtime, state):
         "KeepAlive": True,
         "ThrottleInterval": 30,
         "LimitLoadToSessionType": "Aqua",
-        "ProcessType": "Background",
+        "ProcessType": "Interactive" if headless else "Background",
         "ExitTimeOut": 20,
         "Umask": 0o077,
         "EnvironmentVariables": {
-            "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            "PATH": path,
             "PYTHONUNBUFFERED": "1",
         },
         "StandardOutPath": str(state / "launchd.out.log"),
@@ -129,7 +135,9 @@ def _prepare(config_root, source_root, state, runtime, staging, uv):
     _run(uv, "sync", "--frozen", "--no-dev", "--project", str(staging), check=True)
     _run(str(staging / ".venv/bin/python"), "-c", "import slack_conductor.cli", check=True)
     candidate = state / "candidate-launchagent.plist"
-    candidate.write_bytes(plistlib.dumps(plist(runtime, state)))
+    candidate.write_bytes(
+        plistlib.dumps(plist(runtime, state, runtime_adapter=config.runtime_adapter))
+    )
     candidate.chmod(0o600)
     _run("plutil", "-lint", str(candidate), check=True)
     return candidate
