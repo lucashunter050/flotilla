@@ -8,7 +8,7 @@ import subprocess
 import threading
 import time
 
-from . import agy_stream
+from .agy_acp import AgyACP
 from .claude_archive import project_directory
 from .claude_stream import ClaudeStream
 from .codex_images import attach_images, generated_image
@@ -159,10 +159,12 @@ class Execution:
         last_output = ""
         last_result = ""
         native_known = False
+        expected_native_id = session["native_id"]
         engine = session["engine"]
         is_codex = engine == "codex"
         is_claude = engine == "claude"
         is_agy = engine == "agy"
+        spec = json.loads(session["spec"])
         recorded_effective = session["effective"]
         try:
             with self._lock:
@@ -182,7 +184,7 @@ class Execution:
                     engine,
                     session["native_id"],
                     first=first,
-                    spec=json.loads(session["spec"]),
+                    spec=spec,
                 )
                 fresh_transcript = None
                 if is_claude and first and session["native_id"]:
@@ -204,6 +206,8 @@ class Execution:
                 self._processes[sid] = process
                 if is_codex:
                     channel = CodexServer(process)
+                elif is_agy:
+                    channel = AgyACP(process)
                 elif is_claude:
                     channel = ClaudeStream(
                         process,
@@ -213,7 +217,13 @@ class Execution:
             if is_codex:
                 lines = self._codex_lines(channel, session, turn)
             elif is_agy:
-                lines = agy_stream.lines(process, turn["prompt"])
+                expected_native_id = channel.start(session["path"], spec, expected_native_id)
+                if expected_native_id != session["native_id"]:
+                    with self.store.connect() as db:
+                        db.execute(
+                            "UPDATE sessions SET native_id=? WHERE id=?", (expected_native_id, sid)
+                        )
+                lines = channel.lines(turn["prompt"])
             else:
                 channel.start(turn["prompt"], turn["message_id"])
                 lines = channel.lines(lambda: callback_deadline)
@@ -226,17 +236,21 @@ class Execution:
                 if len(line) > 2_000_000:
                     raise RuntimeError("Headless event exceeded size limit")
                 native_id, event = decode(engine, line)
-                if is_agy and event and event["kind"] == "result" and not native_id:
+                if is_agy and event and event["kind"] == "result" and not native_known:
                     raise RuntimeError(
                         event["text"]
                         if event.get("error")
-                        else "Antigravity returned no conversation ID"
+                        else "Antigravity returned a result without acknowledging the prompt"
                     )
                 try:
                     native = json.loads(line)
                 except ValueError:
                     native = {}
                 if isinstance(native, dict):
+                    if is_agy and native.get("event") == "steer_ack":
+                        with self._lock:
+                            self._reconcile_steers(sid)
+                        continue
                     if (
                         result_seen
                         and not draining
@@ -266,7 +280,7 @@ class Execution:
                         message.get("model") if isinstance(message, dict) else None
                     )
                     if isinstance(model, str) and model:
-                        effective = {**json.loads(session["spec"]), "model": model}
+                        effective = {**spec, "model": model}
                         if "effort" in native:
                             effective["effort"] = native["effort"]
                         encoded = json.dumps(effective)
@@ -277,10 +291,10 @@ class Execution:
                                 )
                             recorded_effective = encoded
                 if native_id:
-                    if session["native_id"] and native_id != session["native_id"]:
+                    if expected_native_id and native_id != expected_native_id:
                         raise RuntimeError("Native session identity changed")
                     if not native_known:
-                        if native_id != session["native_id"]:
+                        if native_id != expected_native_id:
                             with self.store.connect() as db:
                                 db.execute(
                                     "UPDATE sessions SET native_id=? WHERE id=?", (native_id, sid)
@@ -289,13 +303,12 @@ class Execution:
                         with self._lock:
                             if self._session(sid)["activity"] == "working":
                                 self._pickup(turn)
-                                if not is_agy:
-                                    self._active_turns[sid] = (
-                                        channel,
-                                        native_id,
-                                        native.get("turn_id"),
-                                        turn,
-                                    )
+                                self._active_turns[sid] = (
+                                    channel,
+                                    native_id,
+                                    native.get("turn_id"),
+                                    turn,
+                                )
                 if event and native_known:
                     kind = event["kind"]
                     job_id = event.get("job_id")
@@ -332,8 +345,6 @@ class Execution:
                             result_after_notification = False
                     final_result = kind == "result" and (not background_seen or needs_attention)
                     if final_result:
-                        if is_agy:
-                            agy_stream.finish(process, event)
                         with self._lock:
                             if is_claude:
                                 channel.finish()

@@ -1160,54 +1160,105 @@ def test_successful_checkout_survives_failed_binding_commit(tmp_path, monkeypatc
     assert not list(config.state_dir.glob("checkout-*.ready"))
 
 
-def test_agy_streams_and_resumes_after_worker_restart(tmp_path, monkeypatch):
-    config, _ = _fixture(tmp_path, "agy")
-    config.agy_binary = tmp_path / "agy"
-    config.agy_binary.write_text(
-        """#!/usr/bin/env python3
-import json, sys
+AGY_SCRIPT = """#!/usr/bin/env python3
+import json, os, sys, time
+from pathlib import Path
 args = sys.argv[1:]
-assert '--dangerously-skip-permissions' in args
-assert args[args.index('--model') + 1] == 'gemini-4-hydrogen-medium'
+assert args == ['acp', '--process-per-session', '--dangerously-skip-permissions'], args
+calls = Path(os.environ['HEADLESS_CALLS'])
 
-def emit(event, **fields):
-    print(json.dumps({'event': event, event: fields}), flush=True)
+def emit(**fields):
+    print(json.dumps({'jsonrpc': '2.0', **fields}), flush=True)
 
-message = json.loads(sys.stdin.readline())
-assert message['event'] == 'user'
-prompt = message['message']['content']
-assert sys.stdin.readline() == ''
-if prompt == 'first':
-    assert '--conversation' not in args
+def reply(request, **result):
+    emit(id=request['id'], result=result)
+
+def update(**fields):
+    emit(method='session/update', params={
+        'sessionId': 'agy-id',
+        'update': fields,
+    })
+
+def receive():
+    request = json.loads(sys.stdin.readline())
+    with calls.open('a') as log:
+        log.write(json.dumps(request) + chr(10))
+    return request
+
+prior = receive()
+assert prior['method'] == 'initialize'
+reply(prior, protocolVersion=1, agentCapabilities={'loadSession': True})
+start = receive()
+assert start['method'] in {'session/new', 'session/load', 'session/resume'}
+if start['method'] == 'session/new':
+    reply(start, sessionId='agy-id', configOptions=[])
 else:
-    assert args[args.index('--conversation') + 1] == 'agy-id'
-emit('init', model='gemini-4-hydrogen-medium')
-emit('step_update', conversation_id='agy-id', step_type='user_input')
-emit('step_update', conversation_id='agy-id', step_type='agent_response',
-     step_index=1, text_delta='provisional')
-emit('result', conversation_id='agy-id', status='SUCCESS', response=prompt + ' result')
+    assert start['params']['sessionId'] == 'agy-id'
+    reply(start, configOptions=[])
+request = receive()
+while request['method'] == 'session/set_config_option':
+    assert request['params']['sessionId'] == 'agy-id'
+    reply(request, configOptions=[
+        {'id':'model','type':'select','currentValue':'gemini-4-neon-medium','options':[]},
+        {'id':'thought_level','type':'select','currentValue':'medium','options':[]},
+    ])
+    request = receive()
+assert request['method'] == 'session/prompt'
+prompt = request['params']['prompt'][0]['text']
+update(sessionUpdate='agent_message_chunk', content={'type':'text','text':'provisional '})
+if prompt == 'hold':
+    update(sessionUpdate='tool_call', toolCallId='bash', title='Run command', kind='execute',
+           status='in_progress', content=[])
+    replacement = receive()
+    assert replacement['method'] == 'session/prompt'
+    assert replacement['params']['sessionId'] == 'agy-id'
+    assert replacement['params']['prompt'][0]['text'] == 'redirect'
+    reply(request, stopReason='end_turn')
+    while not calls.with_suffix('.release').exists():
+        time.sleep(0.02)
+    request = replacement
+    prompt = 'redirect'
+    Path('artifact.txt').write_text('generated')
+answer = prompt + ' result'
+if prompt == 'redirect':
+    answer += ' [generated file](artifact.txt)'
+update(sessionUpdate='agent_message_chunk', content={'type':'text','text':answer})
+reply(request, stopReason='end_turn')
+sys.stdin.read()
 """
-    )
-    config.agy_binary.chmod(0o755)
 
-    runtime = HeadlessRuntime(config)
-    assert "agy" not in runtime.probe()["configuration"]["engines"]
-    with pytest.raises(Unsupported, match="external-sandbox"):
-        runtime.create("unsupported", {})
+
+def _agy_fixture(tmp_path, monkeypatch):
+    config, calls = _fixture(tmp_path, "agy")
+    config.agy_binary = tmp_path / "agy"
+    config.agy_binary.write_text(AGY_SCRIPT)
+    config.agy_binary.chmod(0o755)
+    monkeypatch.setenv("HEADLESS_CALLS", str(calls))
+    return config, calls
+
+
+def _allow_agy(config, monkeypatch):
     monkeypatch.setattr(
         "slack_conductor.headless.permissions.sys", SimpleNamespace(platform="linux")
     )
     monkeypatch.setenv("FLOTILLA_ISOLATED_WORKER", "1")
     config.engine_permission_policy = "external-sandbox"
-    config.engine_model = "gemini-4-hydrogen-medium"
+    config.engine_model = "gemini-4-neon-medium"
+
+
+def test_agy_streams_and_resumes_after_worker_restart(tmp_path, monkeypatch):
+    config, calls = _agy_fixture(tmp_path, monkeypatch)
+    runtime = HeadlessRuntime(config)
+    assert "agy" not in runtime.probe()["configuration"]["engines"]
+    with pytest.raises(Unsupported, match="external-sandbox"):
+        runtime.create("unsupported", {})
+    _allow_agy(config, monkeypatch)
 
     assert runtime.probe()["configuration"]["engine_capabilities"]["agy"] == {
         "queue": True,
-        "steer": False,
+        "steer": True,
     }
     sid = runtime.create("agy-create", {})["session_id"]
-    with pytest.raises(Unsupported, match="queue delivery"):
-        runtime.submit("steer", sid, "message", "run", "no", {"send_mode": "steer"})
 
     for prompt in ("first", "second"):
         runtime = HeadlessRuntime(config)
@@ -1218,7 +1269,7 @@ emit('result', conversation_id='agy-id', status='SUCCESS', response=prompt + ' r
                 lambda runtime=runtime, prompt=prompt: (
                     runtime.describe(sid)["activity"] == "idle"
                     and any(
-                        row["event"].get("text") == f"{prompt} result"
+                        row["event"].get("text") == f"provisional {prompt} result"
                         for row in runtime.observe(sid)["events"]
                     )
                 )
@@ -1229,10 +1280,80 @@ emit('result', conversation_id='agy-id', status='SUCCESS', response=prompt + ' r
 
     events = [row["event"] for row in runtime.observe(sid)["events"]]
     assert [event["text"] for event in events if event["kind"] == "text_delta"] == [
-        "provisional",
-        "provisional",
-    ]
-    assert [event["text"] for event in events if event["kind"] == "result"] == [
+        "provisional ",
         "first result",
+        "provisional ",
         "second result",
     ]
+    assert [event["text"] for event in events if event["kind"] == "result"] == [
+        "provisional first result",
+        "provisional second result",
+    ]
+    methods = [json.loads(line)["method"] for line in calls.read_text().splitlines()]
+    assert methods.count("session/new") == 1
+    assert methods.count("session/load") + methods.count("session/resume") == 1
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_agy_native_steering_owns_active_turn_and_preserves_queue(tmp_path, monkeypatch, interrupt):
+    config, calls = _agy_fixture(tmp_path, monkeypatch)
+    _allow_agy(config, monkeypatch)
+    runtime = HeadlessRuntime(config)
+    sid = runtime.create("create", {})["session_id"]
+    assert runtime.describe(sid)["capabilities"]["steer"]
+    runtime.submit("start", sid, "original", "original-run", "hold", {"send_mode": "steer"})
+    runtime.start({sid: sid})
+    try:
+        _wait(lambda: sid in runtime._active_turns)
+        runtime.submit("queue", sid, "queued", "queued-run", "follow-up", {"send_mode": "queue"})
+
+        def steer():
+            return runtime.submit(
+                "steer", sid, "steering", "run-unused", "redirect", {"send_mode": "steer"}
+            )
+
+        pending = steer()
+        assert pending["state"] == "pending"
+        assert steer() == pending
+        _wait(lambda: '"redirect"' in calls.read_text())
+        assert runtime.describe(sid)["activity"] == "working"
+        assert not any(row["event"]["kind"] == "result" for row in runtime.observe(sid)["events"])
+        if interrupt:
+            receipt = runtime.interrupt("stop", sid)
+            assert receipt["state"] == "interrupted"
+            assert runtime.interrupt("stop", sid) == receipt
+            _wait(lambda: sid not in runtime._processes)
+            assert runtime.describe(sid)["activity"] == "attention"
+            assert steer()["state"] == "uncertain"
+            assert '"follow-up"' not in calls.read_text()
+            return
+
+        calls.with_suffix(".release").touch()
+        _wait(lambda: runtime.describe(sid)["activity"] == "idle")
+        accepted = steer()
+        assert accepted["state"] == "picked_up"
+        assert accepted["run_id"] == "original-run"
+        assert accepted["segment_id"] == pending["segment_id"]
+        events = runtime.observe(sid)["events"]
+        assert any(
+            part["kind"] == "tool" for row in events for part in row["event"].get("parts", [])
+        )
+        results = [row for row in events if row["event"]["kind"] == "result"]
+        assert [row["run_id"] for row in results] == ["original-run", "queued-run"]
+        result = results[0]["event"]["text"]
+        assert "redirect result" in result
+        assert sum(row["message_id"] == "steering" for row in events) == 1
+        plan = runtime.files(
+            "files.prepare",
+            {
+                "key": "agy-reply",
+                "workspace_id": sid,
+                "session_id": sid,
+                "status": {"event_key": "agy-reply", "result": result},
+            },
+        )
+        assert len(plan["files"]) == 1
+        assert plan["files"][0]["name"] == "artifact.txt" and not plan["files"][0]["error"]
+        assert calls.read_text().count('"redirect"') == 1
+    finally:
+        runtime.shutdown()

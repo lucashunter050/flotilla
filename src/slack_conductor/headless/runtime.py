@@ -282,7 +282,7 @@ class HeadlessRuntime(Execution):
                 "default_engine": self.config.engine,
                 "default_send_mode": getattr(self.config, "send_mode", "queue"),
                 "engine_capabilities": {
-                    engine: {"queue": True, "steer": engine != "agy"} for engine in engines
+                    engine: {"queue": True, "steer": True} for engine in engines
                 },
                 "engine_efforts": {
                     "claude": list(CLAUDE_EFFORTS),
@@ -310,7 +310,7 @@ class HeadlessRuntime(Execution):
             "workspace_id": row["workspace_id"],
             "adapter": "headless",
             "engine": row["engine"],
-            "capabilities": {"queue": True, "steer": row["engine"] != "agy"},
+            "capabilities": {"queue": True, "steer": True},
             "native_id": row["native_id"],
             "state": row["state"],
             "activity": row["activity"],
@@ -382,8 +382,6 @@ class HeadlessRuntime(Execution):
             mode = "queue"
         if mode not in {"queue", "steer"}:
             raise Unsupported(f"Unsupported delivery mode: {mode}")
-        if mode == "steer" and row["engine"] == "agy":
-            raise Unsupported("Antigravity turns support queue delivery")
         fixed = json.loads(row["spec"])
         for key in ("model", "effort", "permission_policy"):
             if key not in options or (key != "permission_policy" and options[key] in (None, "")):
@@ -506,7 +504,11 @@ class HeadlessRuntime(Execution):
             if not receipt.done():
                 self._pending_steers.setdefault(sid, []).append(item)
                 continue
-            state = "uncertain" if receipt.exception() else "steered"
+            error = receipt.exception()
+            if isinstance(error, Rejected):
+                state = "rejected"
+            else:
+                state = "uncertain" if error else "steered"
             self._settle_steer(turn, prompt, value, state)
 
     def _settle_steer(self, turn, prompt, value, state):

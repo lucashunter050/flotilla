@@ -18,7 +18,13 @@ def command(config, engine, native_id, *, first=False, spec=None):
     model = spec.get("model", getattr(config, "engine_model", None))
     effort = spec.get("effort", getattr(config, "engine_effort", None))
     if engine == "agy":
-        return agy_stream.command(config, native_id, policy, model, effort)
+        agy_stream.require_policy(policy, config.engine_permission_policy)
+        return [
+            str(config.agy_binary),
+            "acp",
+            "--process-per-session",
+            "--dangerously-skip-permissions",
+        ]
     if engine == "claude":
         args = [
             str(config.claude_binary),

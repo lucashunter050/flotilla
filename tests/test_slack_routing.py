@@ -852,7 +852,13 @@ def test_headless_conflicting_prefixes_are_rejected():
         parse("[sol][astra] investigate", "B", config)
 
 
-def test_headless_steering_uses_the_bound_sessions_capabilities(tmp_path):
+@pytest.mark.parametrize(
+    ("selector", "steer_engine", "model"),
+    [("[sol]", "codex", "gpt-6.2-sol"), ("[neon]", "agy", "gemini-4-neon-medium")],
+)
+def test_headless_steering_uses_the_bound_sessions_capabilities(
+    tmp_path, selector, steer_engine, model
+):
     bridge, endpoints = setup(tmp_path)
     client_id = register(bridge, endpoints, "U2", "1" * 32, backend="headless")
     peer = endpoints[client_id]
@@ -861,18 +867,18 @@ def test_headless_steering_uses_the_bound_sessions_capabilities(tmp_path):
         **probe,
         "adapter": "headless",
         "configuration": {
-            "engines": ["claude", "codex"],
+            "engines": ["claude", steer_engine],
             "default_engine": "claude",
             "engine_capabilities": {
                 "claude": {"queue": True, "steer": False},
-                "codex": {"queue": True, "steer": True},
+                steer_engine: {"queue": True, "steer": True},
             },
         },
     }
     created = []
     descriptions = {
         "claude": {"capabilities": {"queue": True, "steer": False}},
-        "codex": {"capabilities": {"queue": True, "steer": True}},
+        steer_engine: {"capabilities": {"queue": True, "steer": True}},
     }
 
     def create(key, options):
@@ -894,13 +900,13 @@ def test_headless_steering_uses_the_bound_sessions_capabilities(tmp_path):
     process("3", "[sol] use a different model without [new]")
     assert len(created) == len(peer.sent) == 1
 
-    process("4", "[new][sol][xhigh][queue] start a Codex session")
+    process("4", f"[new]{selector}[xhigh][queue] start a new session")
     process("5", "steer by default in the new session")
-    assert [item["engine"] for item in created] == ["", "codex"]
-    assert created[1]["model"] == "gpt-6.2-sol"
+    assert [item["engine"] for item in created] == ["", steer_engine]
+    assert created[1]["model"] == model
     assert created[1]["effort"] == "xhigh"
     assert [send[-1]["send_mode"] for send in peer.sent] == ["queue", "queue", "steer"]
-    assert peer.sent[-1][1] == "codex"
+    assert peer.sent[-1][1] == steer_engine
 
 
 def test_old_headless_worker_accepts_queue_and_rejects_new_session_controls(tmp_path):
