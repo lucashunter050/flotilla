@@ -296,6 +296,8 @@ def test_atomic_first_summoner_routes_to_one_client_and_survives_restart(tmp_pat
     winner = route["client_id"]
     assert winner in {one, two}
     loser = two if winner == one else one
+    assert router.to_bridge(winner).store.event_ready.is_set()
+    assert not router.to_bridge(loser).store.event_ready.is_set()
     reboot = Routing(bridge)
     reboot.restore()
     target = reboot.to_bridge(winner)

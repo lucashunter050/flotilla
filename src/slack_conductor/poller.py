@@ -130,6 +130,28 @@ class Poller:
         self.last_text.pop(old["id"], None)
         return self.store.status(status["id"])
 
+    @staticmethod
+    def steering_text(note):
+        return render("steering", detail="waiting for engine confirmation", note=note)
+
+    def record_submission(self, status, receipt, *, starting):
+        latest = {
+            "pending": "steering",
+            "queued": "starting agent" if starting else "queued",
+            "picked_up": "starting agent",
+        }.get(receipt.get("state"), "starting agent")
+        note = receipt.get("warning") or ""
+        self.store.update(status["id"], note=note, latest=latest)
+        if latest == "steering":
+            text = self.steering_text(note)
+            if self.last_text.get(status["id"]) != text:
+                try:
+                    self.slack.edit(status, text)
+                except Exception:
+                    log.exception("Steering status update failed for status %s", status["id"])
+                else:
+                    self.last_text[status["id"]] = text
+
     def tick(self):
         if hasattr(self.uploads, "maintenance"):
             self.uploads.maintenance()
@@ -173,7 +195,10 @@ class Poller:
                             latest = wait_reason
                         elif state == "pending":
                             latest = "steering"
-                        elif status["latest"] in (DISK_WAIT_REASON, CONDUCTOR_CHAT_SELECTION):
+                        elif status["latest"] in (
+                            DISK_WAIT_REASON,
+                            CONDUCTOR_CHAT_SELECTION,
+                        ):
                             latest = "queued"
                         else:
                             latest = status["latest"]
@@ -363,11 +388,11 @@ class Poller:
         elif status["latest"] == DISK_WAIT_REASON:
             text = render("queued", detail=DISK_WAIT_DETAIL)
         elif status["latest"] == "steering":
-            text = render("working", detail="steering submitted; waiting for engine pickup")
+            text = self.steering_text(status["note"])
         else:
             text = render(
                 "queued" if status["latest"] == "queued" else "starting",
-                detail="waiting for current turn" if status["latest"] == "queued" else "",
+                detail="waiting for engine pickup" if status["latest"] == "queued" else "",
                 note=status["note"],
             )
         if now - status["last_edit"] >= 1.5 and self.last_text.get(status["id"]) != text:

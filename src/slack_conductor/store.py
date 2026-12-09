@@ -1,5 +1,6 @@
 import json
 import sqlite3
+import threading
 from contextlib import contextmanager
 
 SCHEMA = """
@@ -42,6 +43,7 @@ CREATE TABLE IF NOT EXISTS slack_legacy_defaults (
 class Store:
     def __init__(self, path):
         self.path = path
+        self.event_ready = threading.Event()
         with self.connect() as conn:
             conn.executescript(SCHEMA)
             if "retry_at" not in {row[1] for row in conn.execute("PRAGMA table_info(events)")}:
@@ -93,13 +95,16 @@ class Store:
 
     def accept(self, key, event):
         with self.connect() as conn:
-            return (
+            inserted = (
                 conn.execute(
                     "INSERT OR IGNORE INTO events(key,payload) VALUES (?,?)",
                     (key, json.dumps(event)),
                 ).rowcount
                 == 1
             )
+        if inserted:
+            self.event_ready.set()
+        return inserted
 
     def migrate_legacy_routes(self, team_id, owner_id, client_id):
         with self.connect() as conn:
@@ -237,7 +242,9 @@ class Store:
                 f"INSERT OR IGNORE INTO {table}(key,payload) VALUES (?,?)",
                 (key, json.dumps(event)),
             ).rowcount
-            return winning, bool(inserted)
+        if inserted:
+            destination.event_ready.set()
+        return winning, bool(inserted)
 
     def next_event(self):
         rows = self.rows(

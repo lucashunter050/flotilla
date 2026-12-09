@@ -11,6 +11,7 @@ STATES = {
     "thinking": ("🧠", "Thinking"),
     "working": ("⚙️", "Working"),
     "waiting": ("⏳", "Waiting"),
+    "steering": ("↪️", "Steer sent"),
     "queued": ("🕓", "Queued"),
     "sending": ("📤", "Sending"),
     "done": ("✅", "Done"),

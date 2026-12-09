@@ -46,7 +46,10 @@ def test_file_message_acceptance_and_content_free_audit(bridge_state, caplog):
     }
     with caplog.at_level(logging.INFO):
         assert bridge.receive(body)
+        assert store.event_ready.is_set()
+        store.event_ready.clear()
         assert not bridge.receive(body)
+        assert not store.event_ready.is_set()
         assert not bridge.receive(
             {**body, "event": {**body["event"], "subtype": "message_changed"}}
         )

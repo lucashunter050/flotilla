@@ -130,34 +130,31 @@ class Bridge:
             if options["send_mode"] is None:
                 options["send_mode"] = "steer"
             return
+        if session_id and self.config.runtime_adapter == "headless":
+            description = self.conductor.rpc("runtime.describe", {"session_id": session_id})
+            capabilities = description.get("capabilities")
+            if capabilities is not None:
+                self.check_send_mode(options, capabilities, "session")
+                return description.get("activity")
         probe = self.conductor.probe()
         capabilities = probe.get("capabilities", {})
         configuration = probe.get("configuration", {})
-        if probe.get("adapter") == "headless":
-            if session_id:
-                description = self.conductor.rpc("runtime.describe", {"session_id": session_id})
-                capabilities = description.get("capabilities", capabilities)
-            else:
-                if "engine_capabilities" not in configuration and any(
-                    options.get(key) for key in ("engine", "model", "effort")
-                ):
-                    raise ValueError(
-                        "This headless client needs an upgrade to select an engine, model or effort."
-                    )
-                engine = options.get("engine") or configuration.get("default_engine")
-                if engine and engine not in configuration.get("engines", (engine,)):
-                    raise ValueError(f"This profile does not support the {engine} engine.")
-                capabilities = configuration.get("engine_capabilities", {}).get(
-                    engine, capabilities
+        if probe.get("adapter") == "headless" and not session_id:
+            if "engine_capabilities" not in configuration and any(
+                options.get(key) for key in ("engine", "model", "effort")
+            ):
+                raise ValueError(
+                    "This headless client needs an upgrade to select an engine, model or effort."
                 )
-                efforts = configuration.get("engine_efforts", {}).get(engine)
-                if efforts is not None and options["effort"] and options["effort"] not in efforts:
-                    raise ValueError(f"The {engine} engine does not support this effort level.")
-        if options["send_mode"] is None:
-            options["send_mode"] = "steer" if capabilities.get("steer") else "queue"
-        if not capabilities.get(options["send_mode"]):
-            target = "session" if session_id and probe.get("adapter") == "headless" else "profile"
-            raise ValueError(f"This {target} does not support {options['send_mode']}.")
+            engine = options.get("engine") or configuration.get("default_engine")
+            if engine and engine not in configuration.get("engines", (engine,)):
+                raise ValueError(f"This profile does not support the {engine} engine.")
+            capabilities = configuration.get("engine_capabilities", {}).get(engine, capabilities)
+            efforts = configuration.get("engine_efforts", {}).get(engine)
+            if efforts is not None and options["effort"] and options["effort"] not in efforts:
+                raise ValueError(f"The {engine} engine does not support this effort level.")
+        target = "session" if session_id and probe.get("adapter") == "headless" else "profile"
+        self.check_send_mode(options, capabilities, target)
         if session_id:
             return
         if not probe.get("capabilities", {}).get("create"):
@@ -166,6 +163,13 @@ class Bridge:
             raise ValueError("This profile does not support the selected model.")
         if options["fast"] and not configuration.get("fast"):
             raise ValueError("This profile does not support fast mode.")
+
+    @staticmethod
+    def check_send_mode(options, capabilities, target):
+        if options["send_mode"] is None:
+            options["send_mode"] = "steer" if capabilities.get("steer") else "queue"
+        if not capabilities.get(options["send_mode"]):
+            raise ValueError(f"This {target} does not support {options['send_mode']}.")
 
     def session_control(self, envelope, thread, command, text):
         action, _, question_id = command.partition(":")
@@ -366,11 +370,14 @@ class Bridge:
                 options = json.loads(saved["options"])
                 prompt = saved["prompt"]
                 needs_default = options["send_mode"] is None
+                activity = None
                 if self.routed:
                     session_id = saved["session_id"]
                     if not session_id and thread and command != "new":
                         session_id = thread["session_id"]
-                    self.check_options(options, session_id)
+                    activity = self.check_options(options, session_id)
+                    if session_id is None:
+                        activity = "idle"
                 elif needs_default:
                     options["send_mode"] = "steer"
                 if needs_default:
@@ -407,11 +414,23 @@ class Bridge:
                 submit_options = options
                 if self.routed and self.config.runtime_adapter == "headless":
                     submit_options = {key: options[key] for key in ("send_mode", "verbose")}
-                note = self.conductor.send(workspace["id"], sid, prompt, submit_options)
-                picked = self.conductor.db.pickup(sid, prompt)
-                self.store.update(
-                    status_id, note=note, latest="starting agent" if picked else "queued"
-                )
+                if (
+                    self.routed
+                    and self.config.runtime_adapter == "headless"
+                    and hasattr(self.conductor, "send_receipt")
+                ):
+                    receipt = self.conductor.send_receipt(
+                        workspace["id"], sid, prompt, submit_options
+                    )
+                    self.poller.record_submission(
+                        self.store.status(status_id), receipt, starting=activity == "idle"
+                    )
+                else:
+                    note = self.conductor.send(workspace["id"], sid, prompt, submit_options)
+                    picked = self.conductor.db.pickup(sid, prompt)
+                    self.store.update(
+                        status_id, note=note, latest="starting agent" if picked else "queued"
+                    )
             self.store.execute("UPDATE events SET state='done' WHERE key=?", (key,))
         except SubmissionRejected as exc:
             self.store.update(status_id, note=exc.note_prefix + str(exc))
@@ -556,6 +575,9 @@ def work_bridge(bridge, connected, stop):
     reconciled = False
     endpoint, store = bridge.conductor, bridge.store
     while not stop.is_set() and getattr(endpoint, "enabled", lambda: True)():
+        # Clear before checking the durable queue so an arrival during polling
+        # wakes the next iteration too.
+        store.event_ready.clear()
         started = time.monotonic()
         if connected.is_set():
             try:
@@ -579,7 +601,7 @@ def work_bridge(bridge, connected, stop):
                 log.info("Conductor reconnect pending")
             except Exception:
                 log.exception("Slack client loop failed")
-        stop.wait(max(0.05, 1 - (time.monotonic() - started)))
+        store.event_ready.wait(max(0.05, 1 - (time.monotonic() - started)))
 
 
 def run(config, store, conductor, creds, stop):
@@ -650,6 +672,8 @@ def run(config, store, conductor, creds, stop):
             stop.set()
             with workers_lock:
                 stopping = list(workers)
+            for active, _, _ in stopping:
+                active.store.event_ready.set()
             for _, _, recovery in stopping:
                 recovery.close()
             for _, worker, _ in stopping:

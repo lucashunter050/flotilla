@@ -198,11 +198,14 @@ class RemotePeer:
         return self.new_workspace(key, spec)
 
     def send(self, wid, sid, prompt, options):
+        return self.send_receipt(wid, sid, prompt, options).get("warning") or ""
+
+    def send_receipt(self, wid, sid, prompt, options):
         with self.lock:
             self.bindings[sid] = wid
         message_id = submission_id(sid, prompt)
         command = "runtime:submit:" + message_id
-        value = self.rpc(
+        return self.rpc(
             "runtime.submit",
             {
                 "command_id": command,
@@ -214,7 +217,6 @@ class RemotePeer:
             },
             key=command,
         )
-        return value.get("warning") or ""
 
     def submission_rejection(self, sid, prompt, note):
         typed = note.startswith(SubmissionRejected.note_prefix)

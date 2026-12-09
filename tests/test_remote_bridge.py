@@ -281,7 +281,7 @@ def test_remote_poller_keeps_original_result_when_native_steer_is_unconfirmed(
     monkeypatch.setattr(remote.db, "receipt", lambda sid, prompt: receipt)
     poller.tick()
     assert store.status(correction)["state"] == "waiting"
-    assert any("waiting for engine pickup" in text for _, text in slack.edits)
+    assert any("*Steer sent* · waiting for engine confirmation" in text for _, text in slack.edits)
 
     receipt["state"] = "uncertain"
     result(conn, "Original result.", "turn")
@@ -398,3 +398,60 @@ def test_poller_reconciles_only_legacy_pre_submit_failure(
     else:
         assert saved["state"] == "waiting"
         assert observed == [("s", "redirect")]
+
+
+@pytest.mark.parametrize(
+    ("receipt_state", "activity", "latest", "shows_waiting"),
+    [
+        ("pending", "working", "steering", True),
+        ("queued", "working", "queued", False),
+        ("queued", "idle", "starting agent", False),
+        ("picked_up", "working", "starting agent", False),
+    ],
+)
+def test_routed_headless_followup_uses_submit_receipt(
+    tmp_path, receipt_state, activity, latest, shows_waiting
+):
+    config = Config(state_dir=tmp_path, runtime_adapter="headless")
+    store = Store(tmp_path / "bridge.sqlite")
+    remote = RemotePeer(config)
+    slack = Slack()
+    slack.call = lambda *args, **kwargs: {"permalink": "https://slack.test/followup"}
+    bridge = Bridge(config, store, remote, slack, "B", "U1", "T1", routed=True)
+    store.bind("C1", "1", {"id": "w", "active_session_id": "s"}, {})
+    operations = []
+
+    def rpc(method, args, *, key=None):
+        operations.append(method)
+        if method == "runtime.describe":
+            return {"capabilities": {"steer": True, "queue": True}, "activity": activity}
+        if method == "runtime.recover":
+            return {"workspace_id": "w", "session_id": "s"}
+        if method == "runtime.observe" and args["view"] == "cursor":
+            return {"cursor": 42}
+        if method == "runtime.submit":
+            assert key == args["command_id"]
+            assert args["options"]["send_mode"] == "steer"
+            return {"state": receipt_state}
+        pytest.fail(f"Unexpected pre-poll RPC {method}")
+
+    remote.rpc = rpc
+    assert bridge.receive(event("2", "<@B> redirect", thread_ts="1"))
+    bridge.process(store.next_event())
+
+    assert operations == [
+        "runtime.describe",
+        "runtime.recover",
+        "runtime.observe",
+        "runtime.submit",
+    ]
+    status = store.rows("SELECT * FROM statuses")[0]
+    assert status["latest"] == latest
+    assert status["state"] == "waiting"
+    assert status["cursor"] == 42
+    assert status["turn_id"] is None
+    assert "*Starting*" in slack.posts[0][2]
+    if shows_waiting:
+        assert "*Steer sent* · waiting for engine confirmation" in slack.edits[0][1]
+    else:
+        assert not slack.edits
