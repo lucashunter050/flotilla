@@ -7,9 +7,12 @@ import threading
 import time
 from concurrent.futures import Future
 
+from .agy_transcript import AgyTranscript
 from .process_host import Rejected, write_json_line
 
 MAX_EVENT = 2_000_000
+STEER_POLL = 0.1
+_POLL_STEERS = object()
 
 
 def _rpc_error(source):
@@ -33,6 +36,9 @@ class AgyACP:
         self._events = queue.Queue()
         self._calls = {}
         self._prompts = {}
+        self._steer_receipts = {}
+        self._transcript = None
+        self._initial_prompt = None
         self._next_id = 0
         self._latest = None
         self._session_id = None
@@ -89,6 +95,7 @@ class AgyACP:
         if not isinstance(sid, str) or not sid or (native_id and native_id != sid):
             raise RuntimeError("Antigravity did not return the expected conversation identity")
         self._session_id = sid
+        self._transcript = AgyTranscript(sid)
         for key, name in (("model", "model"), ("effort", "thought_level")):
             if value := spec.get(key):
                 reply = self._call(
@@ -122,9 +129,26 @@ class AgyACP:
 
     def lines(self, prompt):
         with self._lock:
+            self._initial_prompt = prompt
             self._emit("init", **self._settings)
             self._prompt(prompt)
-        while (event := self._events.get()) is not None:
+        deadline = 0.0
+        while True:
+            timeout = None
+            if self._transcript.watches:
+                if time.monotonic() >= deadline:
+                    with self._lock:
+                        self._observe_steers()
+                    deadline = time.monotonic() + STEER_POLL
+                timeout = max(0, deadline - time.monotonic())
+            try:
+                event = self._events.get(timeout=timeout)
+            except queue.Empty:
+                continue
+            if event is _POLL_STEERS:
+                continue
+            if event is None:
+                return
             if isinstance(event, Exception):
                 raise event
             yield event
@@ -133,9 +157,27 @@ class AgyACP:
         with self._lock:
             if self._latest is None or self._closed or self._session_id != thread_id:
                 raise Rejected("Antigravity has no matching active turn")
-            response = self._prompt(prompt)
+            # A delayed copy of the foreground input must not acknowledge a
+            # steering request with exactly the same text.
+            position = self._transcript.position() if prompt != self._initial_prompt else None
+            self._prompt(prompt)
+            receipt = Future()
+            self._steer_receipts[self._latest] = receipt
+            was_watching = bool(self._transcript.watches)
+            self._transcript.watch(self._latest, prompt, position)
+            if not was_watching and self._transcript.watches:
+                self._events.put(_POLL_STEERS)
             self._text.clear()
-            return response
+            return receipt
+
+    def _observe_steers(self):
+        if not self._steer_receipts:
+            return
+        for request_id in self._transcript.confirmations():
+            receipt = self._steer_receipts.get(request_id)
+            if receipt is not None and not receipt.done():
+                receipt.set_result(None)
+                self._emit("steer_ack")
 
     def _pickup(self):
         if not self._picked_up:
@@ -174,6 +216,7 @@ class AgyACP:
             else:
                 response.set_result(result)
             return
+        self._observe_steers()
         response = self._prompts.pop(request_id, None)
         if response is None:
             return
@@ -182,6 +225,14 @@ class AgyACP:
             response.set_exception(RuntimeError(error or "Antigravity did not complete the turn."))
         else:
             response.set_result(result)
+        receipt = self._steer_receipts.pop(request_id, None)
+        if receipt is not None:
+            self._transcript.forget(request_id)
+        if receipt is not None and not receipt.done():
+            if failure := response.exception():
+                receipt.set_exception(failure)
+            else:
+                receipt.set_result(result)
         # A response acknowledges its own prompt. Only the newest response
         # can end the Flotilla turn, since earlier prompts may be superseded.
         if request_id != self._latest:
@@ -229,7 +280,14 @@ class AgyACP:
         finally:
             with self._lock:
                 self._closed = True
-                for response in (*self._calls.values(), *self._prompts.values()):
+                self._observe_steers()
+                if self._transcript is not None:
+                    self._transcript.close()
+                for response in (
+                    *self._calls.values(),
+                    *self._prompts.values(),
+                    *self._steer_receipts.values(),
+                ):
                     if not response.done():
                         response.set_exception(failure)
                 self._events.put(failure)

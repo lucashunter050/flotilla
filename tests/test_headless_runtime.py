@@ -1329,7 +1329,12 @@ def test_agy_native_steering_owns_active_turn_and_preserves_queue(tmp_path, monk
             return
 
         calls.with_suffix(".release").touch()
-        _wait(lambda: runtime.describe(sid)["activity"] == "idle")
+        _wait(
+            lambda: any(
+                row["run_id"] == "queued-run" and row["event"]["kind"] == "result"
+                for row in runtime.observe(sid)["events"]
+            )
+        )
         accepted = steer()
         assert accepted["state"] == "picked_up"
         assert accepted["run_id"] == "original-run"
