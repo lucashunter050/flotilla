@@ -39,6 +39,7 @@ class Poller:
         # Existing delivering rows from older runtimes have no presentation state.
         phase = turn.phase if turn.phase in {"done", "failed", "attention", "archived"} else "done"
         content, images, file_ids = status["result"], {}, []
+        tracking = status["tracking"]
         if phase in {"done", "failed"} and (
             not status["delivered"] or status["attachments"] != "{}"
         ):
@@ -53,9 +54,10 @@ class Poller:
                     self.last_text[status["id"]] = text
                 return
             content, images, file_ids = self.uploads.result(plan)
-            if any(f.get("error") for f in plan["files"]):
-                phase = "attention"
-                turn.detail = "some files could not be sent"
+            if plan.get("attention") or any(f.get("error") for f in plan["files"]):
+                turn.phase = phase = "attention"
+                turn.detail = plan.get("attention") or "some files could not be sent"
+                tracking = turn.dump()
         parts = pages(phase, content, turn.detail, status["note"])
         for index in range(status["delivered"], len(parts)):
             if index == 0:
@@ -76,7 +78,7 @@ class Poller:
             self.store.update(status["id"], delivered=index + 1)
         if self.notifications:
             self.notifications.observe(status, phase, turn.detail)
-        self.store.update(status["id"], state="complete")
+        self.store.update(status["id"], state="complete", tracking=tracking)
         self.uploads.cleanup(self.store.status(status["id"]))
         self.idle_since.pop(status["id"], None)
         self.last_text.pop(status["id"], None)

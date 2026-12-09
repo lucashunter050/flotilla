@@ -11,7 +11,7 @@ import re
 from . import remote_files
 from .conductor.journal import Unconfirmed
 from .file_links import references
-from .remote_files import CHUNK_BYTES
+from .remote_files import CHUNK_BYTES, SNAPSHOTS_CLEANED, unavailable_plan
 from .uploads import MAX_BYTES, MAX_FILES, Uploads
 
 AssetSource = remote_files.AssetSource
@@ -94,6 +94,19 @@ class RemoteUploads(Uploads):
             )
         except (OSError, TimeoutError, ConnectionError) as exc:
             raise Unconfirmed("Mac client unavailable while preparing files") from exc
+        except (RuntimeError, ValueError) as exc:
+            if str(exc) != SNAPSHOTS_CLEANED:
+                raise
+            # A cleanup tombstone confirms deletion of the source snapshots only.
+            # Recover the saved text without guessing which Slack uploads succeeded.
+            plan = unavailable_plan(status["result"], "source snapshot already cleaned")
+            if plan["files"]:
+                plan["attention"] = (
+                    "Attachment delivery could not be verified. Source snapshots were already cleaned."
+                )
+            plan["source_cleaned"] = True
+            self.save(status, plan)
+            return plan
         try:
             plan = receive_plan(plan, status["result"])
         except (KeyError, TypeError, ValueError):
@@ -108,7 +121,9 @@ class RemoteUploads(Uploads):
 
     def step(self, status, plan):
         for index, item in enumerate(plan["files"]):
-            if item.get("remote_snapshot") and not item.get("snapshot") and not item.get("error"):
+            if item.get("remote_snapshot") and not (
+                item.get("snapshot") or item.get("error") or item.get("permalink")
+            ):
                 try:
                     self._download(status, plan, index, item)
                 except Unconfirmed:
@@ -184,7 +199,7 @@ class RemoteUploads(Uploads):
 
     def cleanup(self, status):
         plan = json.loads(status["attachments"])
-        if plan:
+        if plan and not plan.get("source_cleaned"):
             with self.store.connect() as connection:
                 connection.execute(
                     "INSERT OR IGNORE INTO remote_asset_cleanup(event_key) VALUES (?)",

@@ -5,8 +5,11 @@ from pathlib import Path
 import pytest
 
 from slack_conductor.conductor.journal import Unconfirmed
+from slack_conductor.lifecycle import Turn
+from slack_conductor.poller import Poller
 from slack_conductor.remote_assets import RemoteUploads
 from slack_conductor.remote_files import AssetSource
+from slack_conductor.remote_peer import unpack
 from slack_conductor.store import Store
 from tests.support import status
 
@@ -97,6 +100,109 @@ def test_remote_transfer_resumes_and_uploads_exact_bytes(tmp_path, bridge_state)
     assert not source_path.exists()
     assert not Path(plan["files"][0]["snapshot"]).exists()
     assert len([name for name, _ in calls if name == "files.chunk"]) == 3
+
+
+@pytest.mark.parametrize("with_attachment", [False, True])
+def test_cleaned_snapshot_recovers_existing_reply_without_reupload(
+    tmp_path, bridge_state, with_attachment
+):
+    store, _, db, slack = bridge_state
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "report.txt").write_bytes(b"original attachment")
+    source = AssetSource(tmp_path / "client", Conductor(workspace))
+    answer = "First paragraph. See [docs](https://example.test)."
+    if with_attachment:
+        answer += " [Report](report.txt)."
+    source.call("files.prepare", request("stale", answer))
+    source.call("files.cleanup", {"key": "stale"})
+    sid = status(store, "stale", "report")
+    store.update(sid, state="delivering", result=answer, tracking=Turn(phase="done").dump())
+    calls = []
+    offline = True
+
+    def rpc(method, args, key=None):
+        calls.append(method)
+        if offline:
+            raise OSError("client sleeping")
+        try:
+            return source.call(method, args)
+        except ValueError as exc:
+            return unpack({"error": str(exc)})
+
+    edit = slack.edit
+
+    def flaky_edit(row, text):
+        edit(row, text)
+        raise OSError("Slack accepted the edit but the response was lost")
+
+    slack.edit = flaky_edit
+    poller = Poller(store, db, slack, clock=lambda: 0)
+    poller.uploads = RemoteUploads(store, slack, clock=lambda: 0, rpc=rpc)
+    with pytest.raises(Unconfirmed):
+        poller.deliver(store.status(sid))
+    assert store.status(sid)["attachments"] == "{}"
+    assert not slack.edits
+
+    offline = False
+    with pytest.raises(OSError, match="response was lost"):
+        poller.deliver(store.status(sid))
+    row = store.status(sid)
+    assert row["state"] == "delivering" and row["delivered"] == 0
+    assert json.loads(row["attachments"])["source_cleaned"] is True
+
+    slack.edit = edit
+    store = Store(store.path)
+    poller = Poller(store, db, slack, clock=lambda: 0)
+    poller.uploads = RemoteUploads(store, slack, clock=lambda: 0, rpc=rpc)
+    poller.tick()
+    poller.tick()
+    assert calls == ["files.prepare", "files.prepare"]
+    assert not slack.posts
+    assert slack.edits[0] == slack.edits[1]
+    ts, text = slack.edits[-1]
+    assert ts == row["status_ts"]
+    assert "First paragraph." in text and "[docs](https://example.test)" in text
+    if with_attachment:
+        assert "Needs attention" in text and "delivery could not be verified" in text
+        assert "Report" in text and "source snapshot already cleaned" in text
+    else:
+        assert text == f"✅ *Done*\n\n{answer}"
+    final = store.status(sid)
+    assert final["state"] == "complete" and final["delivered"] == 1
+    assert final["result"] == answer
+    assert Turn.load(final["tracking"]).phase == ("attention" if with_attachment else "done")
+
+
+def test_remote_file_with_saved_slack_receipt_does_not_need_source_snapshot(tmp_path, bridge_state):
+    store, _, _, slack = bridge_state
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "report.txt").write_bytes(b"report")
+    source = AssetSource(tmp_path / "client", Conductor(workspace))
+    answer = "[Report](report.txt)"
+    sid = status(store, "known", "report")
+    store.update(sid, result=answer, workspace_id="w1", session_id="s1")
+    row = store.status(sid)
+    calls = []
+
+    def rpc(method, args, key=None):
+        calls.append(method)
+        return source.call(method, args)
+
+    uploads = RemoteUploads(store, slack, clock=lambda: 0, rpc=rpc)
+    plan = uploads.prepare(row)
+    plan["files"][0].update(file_id="F_RECORDED", permalink="https://slack.test/report")
+    uploads.save(row, plan)
+    source.call("files.cleanup", {"key": "known"})
+    plan = json.loads(store.status(sid)["attachments"])
+    assert uploads.step(row, plan)
+    assert uploads.result(plan) == (
+        "[Report](https://slack.test/report)",
+        {},
+        ["F_RECORDED"],
+    )
+    assert calls == ["files.prepare"]
 
 
 def test_corrupt_partial_snapshot_restarts_download(tmp_path, bridge_state):

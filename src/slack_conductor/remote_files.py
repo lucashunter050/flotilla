@@ -10,6 +10,30 @@ from .file_links import local_path, references
 from .uploads import Uploads
 
 CHUNK_BYTES = 256 * 1024
+SNAPSHOTS_CLEANED = "file snapshots already cleaned for this reply"
+
+
+def unavailable_plan(text, error):
+    """Preserve the answer and mark its local attachment references unavailable."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    plan = {"text": text, "refs": [], "files": []}
+    paths, end = {}, 0
+    for ref in references(text):
+        if ref["start"] < end:
+            continue
+        try:
+            path = local_path(ref["href"], "/")
+        except (ValueError, OSError):
+            path = None
+        if path is None:
+            continue
+        key = str(path)
+        if key not in paths:
+            paths[key] = len(plan["files"])
+            plan["files"].append({"name": path.name, "error": error})
+        plan["refs"].append(dict(ref, file=paths[key]))
+        end = ref["end"]
+    return plan
 
 
 def _identity(key):
@@ -65,7 +89,7 @@ class AssetSource:
         directory = self._directory(key)
         manifest = directory / "plan.json"
         if (directory / "cleaned.json").exists():
-            raise ValueError("file snapshots already cleaned for this reply")
+            raise ValueError(SNAPSHOTS_CLEANED)
         if manifest.exists():
             saved = json.loads(manifest.read_text())
             if (saved["workspace_id"], saved["session_id"], saved["result"]) != (
@@ -86,7 +110,7 @@ class AssetSource:
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         local_status = {"id": _identity(key), "result": status["result"]}
         if workspace is None:
-            plan = self._archived_plan(status["result"])
+            plan = unavailable_plan(status["result"], "workspace archived before file snapshot")
         else:
             # Reuse the current link parser and safe, bounded snapshot implementation.
             local = Uploads(_SnapshotStore(self.state_dir / "source.sqlite"), None, clock=lambda: 0)
@@ -112,30 +136,6 @@ class AssetSource:
             },
         )
         return public
-
-    @staticmethod
-    def _archived_plan(text):
-        text = text.replace("\r\n", "\n").replace("\r", "\n")
-        plan = {"text": text, "refs": [], "files": []}
-        paths, end = {}, 0
-        for ref in references(text):
-            if ref["start"] < end:
-                continue
-            try:
-                path = local_path(ref["href"], "/")
-            except (ValueError, OSError):
-                path = None
-            if path is None:
-                continue
-            key = str(path)
-            if key not in paths:
-                paths[key] = len(plan["files"])
-                plan["files"].append(
-                    {"name": path.name, "error": "workspace archived before file snapshot"}
-                )
-            plan["refs"].append(dict(ref, file=paths[key]))
-            end = ref["end"]
-        return plan
 
     def chunk(self, args):
         directory = self._directory(args["key"])
