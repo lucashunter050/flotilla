@@ -48,6 +48,23 @@ daytona exec flotilla-headless-worker -- rm /data/config/HOLD
 
 The supervisor gives the child 35 seconds to stop. Claude keeps running after an interim answer while its background tasks finish. You can steer during that wait. If the worker loses the callback, it reports the interrupted work and preserves the native conversation for a follow-up when its journal establishes what happened. An ambiguous launch or an unresolved question still needs attention. Recovery never repeats the original prompt automatically.
 
+## Limit resource use on a small GCE worker
+
+Commands started by a headless session share the worker service's systemd control group. Concurrent typechecks and bundles can consume the VM's CPU, memory, and disk bandwidth, leaving SSH and the host services starved. The [small GCE worker drop-in](../deploy/systemd/small-gce-worker.conf) caps those resources for a 2-vCPU, 8 GiB worker with a 100 GiB balanced Persistent Disk. The memory cap confines OOM handling to the worker's control group, and `OOMPolicy=continue` lets its supervisor stay online if a child is killed.
+
+Verify that the device in the drop-in matches the disk backing the worker's checkouts. Adjust the limits for your machine. When the worker is idle, install the drop-in from the Flotilla checkout and restart the service.
+
+```sh
+sudo install -D -m 0644 deploy/systemd/small-gce-worker.conf \
+  /etc/systemd/system/flotilla-worker.service.d/20-resource-limits.conf
+sudo systemctl daemon-reload
+sudo systemctl restart flotilla-worker.service
+systemctl show flotilla-worker.service -p CPUQuotaPerSecUSec -p MemoryHigh -p MemoryMax \
+  -p IOReadBandwidthMax -p IOWriteBandwidthMax -p OOMPolicy
+```
+
+Run resource-heavy checks sequentially on small workers. Wait for a typecheck or bundle to exit before rerunning it or starting the next validation.
+
 ## Operate sessions
 
 Run `flotilla` on the worker with its config root, either through a terminal in the sandbox or a secure remote command. The CLI uses the running worker's local runtime service.
