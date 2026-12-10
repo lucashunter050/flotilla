@@ -34,6 +34,7 @@ class Config:
     pairing_allow_workspace_members: bool = False
     remote_token_file: Path | None = None
     repo: Path = field(default_factory=Path.cwd)
+    worktree_base: str = ""
     workspace_root: Path | None = None
     conductor_db: Path = Path.home() / "Library/Application Support/com.conductor.app/conductor.db"
     state_dir: Path = Path.home() / "Library/Application Support/slack-conductor"
@@ -90,6 +91,10 @@ class Config:
             raise ValueError("mode must be server or client")
         if cfg.runtime_adapter not in {"conductor", "headless"}:
             raise ValueError("runtime_adapter must be conductor or headless")
+        if not isinstance(cfg.worktree_base, str):
+            raise TypeError("worktree_base must be a remote branch such as origin/main")
+        if cfg.worktree_base and (cfg.mode != "client" or cfg.runtime_adapter != "headless"):
+            raise ValueError("worktree_base requires a headless client")
         if cfg.conductor_control not in {"native", "accessibility"}:
             raise ValueError("conductor_control must be native or accessibility")
         for name in ("headless_reserve_bytes", "headless_reserve_inodes"):

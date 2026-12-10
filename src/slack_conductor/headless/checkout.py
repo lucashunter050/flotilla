@@ -10,23 +10,69 @@ from pathlib import Path
 
 from .disk import DISK_WAIT_DETAIL, DiskPressure
 
+CHECKOUT_ERROR = (
+    "Git could not create the session checkout. Check the worker repository and its hooks."
+)
+FETCH_ERROR = (
+    "Git could not fetch the worktree base. Check the worker's Git remote and credentials."
+)
 
-def _git(repo, *args):
+
+def _git(repo, *args, error=CHECKOUT_ERROR, timeout=None, env=None):
     try:
         return subprocess.run(
             ["git", "-C", str(repo), *args],
             capture_output=True,
             check=True,
-            env={**os.environ, "LC_ALL": "C"},
+            timeout=timeout,
+            env={**os.environ, "LC_ALL": "C", **(env or {})},
         ).stdout
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(
+            "Git timed out fetching the worktree base. Check the worker's connection and retry."
+        ) from None
     except subprocess.CalledProcessError as exc:
-        # stderr can contain private hook output. Only expose known categories.
+        # stderr can contain private remote or hook output. Only expose known categories.
         detail = (exc.stderr or b"").lower()
         if b"no space left on device" in detail or b"disk quota exceeded" in detail:
             raise DiskPressure(DISK_WAIT_DETAIL) from None
-        raise RuntimeError(
-            "Git could not create the session checkout. Check the worker repository and its hooks."
-        ) from None
+        raise RuntimeError(error) from None
+
+
+def _fetch_base(repo, base):
+    remote, _, branch = base.partition("/")
+    invalid_base = "worktree_base must name a remote branch such as origin/main."
+    if not remote or not branch:
+        raise ValueError(invalid_base)
+    source = f"refs/heads/{branch}"
+    base_key = hashlib.sha256(base.encode()).hexdigest()
+    destination = f"refs/flotilla/bases/{base_key}"
+    _git(repo, "check-ref-format", source, error=invalid_base)
+    _git(
+        repo,
+        "remote",
+        "get-url",
+        "--",
+        remote,
+        error="The worktree_base remote is missing from the worker repository.",
+    )
+    # Keep the fetched tip separate from the operator's branches and FETCH_HEAD.
+    _git(
+        repo,
+        "fetch",
+        "--no-tags",
+        "--no-prune",
+        "--no-recurse-submodules",
+        "--no-write-fetch-head",
+        "--refmap=",
+        "--",
+        remote,
+        f"+{source}:{destination}",
+        error=FETCH_ERROR,
+        timeout=25,
+        env={"GIT_TERMINAL_PROMPT": "0"},
+    )
+    return _git(repo, "rev-parse", "--verify", f"{destination}^{{commit}}").decode().strip()
 
 
 def git_common_dir(repo):
@@ -38,7 +84,7 @@ def git_common_dir(repo):
 
 
 @contextmanager
-def prepared_worktree(state_dir, repo, path, spec):
+def prepared_worktree(state_dir, repo, path, spec, *, worktree_base=""):
     # Git and SQLite cannot commit together. Keep proof of a successful Git
     # exit until the caller has committed the binding, including across restart.
     marker = state_dir / f"checkout-{path.name}.ready"
@@ -66,7 +112,8 @@ def prepared_worktree(state_dir, repo, path, spec):
                 receipt.write(identity)
                 receipt.flush()
                 os.fsync(receipt.fileno())
-            _git(repo, "worktree", "add", "--detach", str(path), "HEAD")
+            revision = _fetch_base(repo, worktree_base) if worktree_base else "HEAD"
+            _git(repo, "worktree", "add", "--detach", str(path), revision)
             pending.replace(marker)
         except OSError as exc:
             if exc.errno in (errno.ENOSPC, errno.EDQUOT):

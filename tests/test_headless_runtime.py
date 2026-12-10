@@ -1072,6 +1072,52 @@ def test_codex_native_default_is_independent_of_configured_claude_model(tmp_path
         runtime.shutdown()
 
 
+def test_new_sessions_fetch_the_configured_branch_and_reject_stale_fallback(tmp_path):
+    config, _ = _fixture(tmp_path)
+    config.worktree_base = "upstream/release/main"
+    origin = tmp_path / "upstream"
+
+    def git(path, *args):
+        return subprocess.check_output(
+            ["git", "-C", str(path), *args], text=True, stderr=subprocess.PIPE
+        ).strip()
+
+    git(tmp_path, "clone", "-q", str(config.repo), str(origin))
+    git(origin, "switch", "-c", "release/main")
+    git(config.repo, "remote", "add", "upstream", str(origin))
+    local_head = git(config.repo, "rev-parse", "HEAD")
+    runtime = HeadlessRuntime(config)
+    worktrees = []
+
+    for content in ("first remote change", "second remote change"):
+        (origin / "README.md").write_text(content)
+        git(
+            origin,
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-qam",
+            content,
+        )
+        created = runtime.create(content, {})
+        path = Path(runtime.describe(created["session_id"])["path"])
+        worktrees.append(path)
+        assert git(path, "rev-parse", "HEAD") == git(origin, "rev-parse", "HEAD")
+
+    assert (worktrees[0] / "README.md").read_text() == "first remote change"
+    assert git(config.repo, "rev-parse", "HEAD") == local_head
+    assert git(config.repo, "for-each-ref", "refs/remotes/upstream") == ""
+
+    origin.rename(tmp_path / "offline")
+    assert runtime.create("second remote change", {}) == created
+    with pytest.raises(RuntimeError, match="could not fetch the worktree base"):
+        runtime.create("offline", {})
+    assert sorted(config.workspace_root.glob("headless-sessions/*")) == sorted(worktrees)
+    assert len(runtime.sessions()) == 2
+
+
 def test_checkout_failure_isolated_and_same_command_can_retry(tmp_path, monkeypatch):
     from slack_conductor.headless import checkout
     from slack_conductor.remote_client import Dispatcher
