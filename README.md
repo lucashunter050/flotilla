@@ -20,6 +20,8 @@ DM Flotilla `sessions` to see your open Slack sessions across profiles. Each ent
 
 Invite **Flotilla** to the channel and mention it in a message.
 
+Use [`[code]` in a discussion](docs/connect-client.md#hand-a-discussion-off-to-a-code-channel) to start the work in a dedicated Slack code channel.
+
 ```text
 @flotilla [fable][high] investigate this bug
 @flotilla [queue] also add a focused regression test

@@ -5,6 +5,7 @@ import threading
 
 from slack_sdk.errors import SlackClientError
 
+from .code_channels import handoff_text
 from .intake import audit
 from .markdown import markdown_chunks
 from .pairing import PAIR_CODE, PROFILE_NAME
@@ -87,6 +88,7 @@ class Routing:
         self.bridges = {self.legacy_id: bridge}
         self.on_bridge = on_bridge
         self.lock = threading.Lock()
+        self.legacy.code_target = self.to_code_bridge
         self.session_links = SessionLinks(bridge.config.state_dir / "session-links.sqlite")
         self.store.migrate_legacy_routes(self.team_id, self.owner_id, self.legacy_id)
 
@@ -108,6 +110,7 @@ class Routing:
                     self.team_id,
                     routed=True,
                 )
+                bridge.code_channel_store = self.store
                 if self.on_bridge:
                     self.on_bridge(bridge)
                 self.bridges[client_id] = bridge
@@ -116,6 +119,11 @@ class Routing:
     def restore(self):
         for profile in self.pairing.list_active(self.team_id):
             self.to_bridge(profile.id)
+
+    def to_code_bridge(self, client_id):
+        if client_id != self.legacy_id and not self.pairing.is_active(client_id):
+            raise ValueError("The selected client profile is disconnected.")
+        return self.to_bridge(client_id)
 
     def private(self, user, text, key):
         return self.slack.post(user, None, text, f"private:{key}", status_header=False)
@@ -304,6 +312,27 @@ class Routing:
             name, event_text = profile_selector(event["text"], self.bot_id)
             if not addressed({**event, "text": event_text}, self.bot_id):
                 raise ValueError("Place [profile:name] immediately after the mention.")
+            code_root = self.store.code_channel_root(self.team_id, channel)
+            if handoff_text(event_text, self.bot_id) is not None:
+                if source == "history":
+                    return False
+                if code_root is not None:
+                    raise ValueError("This is already a Flotilla code channel.")
+                client_id = self.resolve(user, name)
+                if not client_id:
+                    raise ValueError(
+                        "Choose one of your connected profiles. DM me `profiles` to see them."
+                    )
+                accepted = self.store.accept(
+                    key, {**event, "text": event_text, "flotilla_code_profile": client_id}
+                )
+                audit(body, "accepted" if accepted else "duplicate", source)
+                return accepted
+            if code_root == "":
+                raise ValueError("The code channel is still opening. Try again in a moment.")
+            if code_root:
+                thread_ts = code_root
+                event = {**event, "thread_ts": code_root}
             route = self.store.route(self.team_id, channel, thread_ts)
             if route is None:
                 client_id = self.resolve(user, name)

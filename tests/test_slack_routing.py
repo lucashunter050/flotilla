@@ -84,6 +84,146 @@ def event(user, ts, text, *, thread=None, direct=False):
     return {"team_id": "T1", "event": message}
 
 
+def test_code_handoff_keeps_work_in_one_code_channel_across_replay(tmp_path):
+    bridge, endpoints = setup(tmp_path)
+    client_id = register(bridge, endpoints, "U2", "2" * 32, backend="headless")
+    requests = []
+
+    def call(method, **params):
+        if method == "chat_getPermalink":
+            return {"permalink": f"https://slack.test/{params['channel']}/{params['message_ts']}"}
+        if method == "conversations_replies":
+            assert params["channel"] == "C1" and params["ts"] == "1"
+            return {
+                "messages": [
+                    {"user": "U1", "text": "Keep the retry optional.", "ts": "1"},
+                    {"user": "B", "bot_id": "B1", "text": "Skip bot output.", "ts": "1.1"},
+                ],
+            }
+        assert method == "api_call"
+        requests.append((params["api_method"], params["json"]))
+        if (
+            params["api_method"] == "agents.conversations.archive"
+            and requests.count(requests[-1]) == 1
+        ):
+            raise OSError("Slack connection lost")
+        return {"channel_id": "CODE"}
+
+    bridge.slack.call = call
+    router = Routing(bridge)
+    assert router.receive(event("U1", "1", "<@B> discuss the retry"))
+    bridge.process(bridge.store.next_event())
+    old_route = bridge.store.route("T1", "C1", "1")
+    body = event("U2", "2", "<@B> [profile:daytona][code] implement this", thread="1")
+    assert router.receive(body)
+    assert not router.receive(body)
+    request = bridge.store.next_event()
+    bridge.process(request)
+
+    assert bridge.store.route("T1", "C1", "1") == old_route
+    kickoff = bridge.store.code_channel_root("T1", "CODE")
+    assert bridge.store.route("T1", "CODE", kickoff) == {
+        "owner_id": "U2",
+        "client_id": client_id,
+    }
+    assert [post[0] for post in bridge.slack.posts] == ["C1", "CODE"]
+    assert "https://slack.test/C1/1" in bridge.slack.posts[-1][2]
+    method, payload = requests[0]
+    assert method == "agents.conversations.create"
+    assert payload == {
+        "session_id": payload["session_id"],
+        "origin_channel_id": "C1",
+        "origin_message_ts": "2",
+    }
+    reboot = Routing(bridge)
+    bridge.process(request)
+    assert requests == [(method, payload), (method, payload)]
+    assert len(bridge.slack.posts) == 2
+
+    client = reboot.to_bridge(client_id)
+    client.process(client.store.next_event())
+    prompt = endpoints[client_id].sent[0][2]
+    assert "implement this" in prompt and "U1: Keep the retry optional." in prompt
+    assert "Skip bot output" not in prompt
+    assert "sender=<@U2>" in prompt
+    assert len(bridge.conductor.sent) == 1
+
+    followup = event("U1", "3", "<@B> [steer] keep the timeout")
+    followup["event"]["channel"] = "CODE"
+    assert reboot.receive(followup)
+    client.process(client.store.next_event())
+    assert endpoints[client_id].sent[-1][3]["send_mode"] == "steer"
+    assert bridge.slack.posts[-1][:2] == ("CODE", kickoff)
+
+    close = event("U2", "4", "<@B> [close] Shipped the retry.")
+    close["event"]["channel"] = "CODE"
+    assert reboot.receive(close)
+    closing_event = client.store.next_event()
+    client.process(closing_event)
+    client.store.execute("UPDATE events SET retry_at=0 WHERE key=?", (closing_event["key"],))
+    client.process(client.store.next_event())
+    assert requests[-1] == ("agents.conversations.archive", {"channel_id": "CODE"})
+    assert requests[-2] == requests[-1]
+    assert [mutation[0] for mutation in endpoints[client_id].mutations].count("archive") == 1
+    assert "Shipped the retry." in bridge.slack.edits[-1][1]
+    assert client.store.active() == []
+
+
+def test_code_handoff_missing_scope_does_not_start_work_in_origin(tmp_path):
+    bridge, _ = setup(tmp_path)
+
+    def call(method, **params):
+        if method == "chat_getPermalink":
+            return {"permalink": "https://slack.test/thread"}
+        assert params["api_method"] == "agents.conversations.create"
+        raise SlackApiError("Slack API failed", {"error": "missing_scope"})
+
+    bridge.slack.call = call
+    router = Routing(bridge)
+    assert router.receive(event("U1", "2", "<@B> [code] fix the retry", thread="1"))
+    bridge.process(bridge.store.next_event())
+    assert bridge.store.route("T1", "C1", "1") is None
+    assert bridge.store.next_event() is None
+    assert bridge.conductor.sent == []
+    assert len(bridge.slack.posts) == 1
+    assert bridge.slack.posts[0][:2] == ("U1", None)
+    assert "code_channels:manage" in bridge.slack.posts[0][2]
+
+
+def test_code_channel_reserves_ownership_before_retrying_kickoff(tmp_path):
+    bridge, endpoints = setup(tmp_path)
+    register(bridge, endpoints, "U2", "2" * 32)
+    router = Routing(bridge)
+    post = bridge.slack.post
+
+    def call(method, **params):
+        if method == "api_call":
+            return {"channel_id": "CODE"}
+        return {"permalink": "https://slack.test/thread"}
+
+    def interrupted(*args, **kwargs):
+        assert bridge.store.code_channel_root("T1", "CODE") == ""
+        raise OSError("Slack connection lost")
+
+    bridge.slack.call = call
+    bridge.slack.post = interrupted
+    assert router.receive(event("U1", "2", "<@B> [code] fix it"))
+    source = bridge.store.next_event()
+    bridge.process(source)
+    bridge.slack.post = post
+    other = event("U2", "3", "<@B> I have a suggestion")
+    other["event"]["channel"] = "CODE"
+    assert not router.receive(other)
+    assert bridge.slack.posts[-1][:2] == ("U2", None)
+    assert bridge.store.route("T1", "CODE", "3") is None
+
+    bridge.store.execute("UPDATE events SET retry_at=0 WHERE key=?", (source["key"],))
+    bridge.process(bridge.store.next_event())
+    kickoff = bridge.store.code_channel_root("T1", "CODE")
+    assert kickoff
+    assert bridge.store.route("T1", "CODE", kickoff)["owner_id"] == "U1"
+
+
 def connector_dm(ts, text, *, formatted=False):
     attribution = "*Sent using* <@UAPP>"
     visible = f"`{text}`" if formatted else text

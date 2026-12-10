@@ -7,6 +7,7 @@ from contextlib import ExitStack
 from slack_bolt import App
 from slack_bolt.adapter.socket_mode import SocketModeHandler as BoltSocketModeHandler
 
+from .code_channels import archive_code_channel, handoff_text, start_code_channel
 from .conductor.journal import Unconfirmed
 from .connection_health import ConnectionHealth
 from .headless.disk import DISK_WAIT_DETAIL, DISK_WAIT_REASON, DiskPressure, disk_retry_delay
@@ -109,6 +110,8 @@ class Bridge:
         self.config, self.store, self.conductor, self.slack = config, store, conductor, slack
         self.bot_id, self.owner_id, self.team_id = bot_id, owner_id, team_id
         self.routed = routed
+        self.code_channel_store = store
+        self.code_target = None
         self.notifications = Notifications(store, slack, owner_id)
         self.poller = Poller(store, conductor.db, slack, notifications=self.notifications)
         if hasattr(conductor, "make_uploads"):
@@ -243,6 +246,20 @@ class Bridge:
         if reason:
             audit(body, reason, source)
             return False
+        if source == "history" and handoff_text(event["text"], self.bot_id) is not None:
+            return False
+        code_root = self.code_channel_store.code_channel_root(self.team_id, channel)
+        if code_root == "":
+            self.slack.post(
+                event["user"],
+                None,
+                "The code channel is still opening. Try again in a moment.",
+                f"code-opening:{self.team_id}:{channel}:{ts}",
+                status_header=False,
+            )
+            return False
+        if code_root:
+            event = {**event, "thread_ts": code_root}
         # app_mention + message.channels deliver the same message twice with
         # different event IDs. The channel/message identity is the dedupe key.
         try:
@@ -261,17 +278,29 @@ class Bridge:
             self.store.execute("UPDATE events SET state='ignored' WHERE key=?", (key,))
             return
         completed = self.store.rows(
-            "SELECT id FROM statuses WHERE event_key=? AND state IN ('complete','superseded')",
+            "SELECT options FROM statuses WHERE event_key=? AND state IN ('complete','superseded')",
             (key,),
         )
-        if completed:
-            self.store.execute("UPDATE events SET state='done' WHERE key=?", (key,))
-            return
         channel, thread_ts = event["channel"], event.get("thread_ts") or event["ts"]
         self.store.execute("UPDATE events SET state='processing' WHERE key=?", (key,))
         status_id = None
         private_error = self.routed and event.get("user") != self.owner_id
         try:
+            if completed:
+                is_close = json.loads(completed[0]["options"]).get("close")
+                if is_close and self.code_channel_store.code_channel_root(self.team_id, channel):
+                    private_error = True
+                    archive_code_channel(self.slack, channel)
+                self.store.execute("UPDATE events SET state='done' WHERE key=?", (key,))
+                return
+            handoff = handoff_text(event["text"], self.bot_id)
+            if handoff is not None:
+                private_error = True
+                client_id = event.get("flotilla_code_profile", self.config.client_id)
+                target = self.code_target(client_id) if self.code_target else self
+                start_code_channel(target, self.code_channel_store, event, handoff, key, client_id)
+                self.store.execute("UPDATE events SET state='done' WHERE key=?", (key,))
+                return
             notice = self.notifications.reply_target(channel, thread_ts, actor=event.get("user"))
             if notice:
                 self.slack.post(
@@ -311,8 +340,12 @@ class Bridge:
                 if self.config.runtime_adapter == "headless":
                     raise ValueError("Use [new] to change the engine, model or effort.")
                 raise ValueError("Use [new] to change the model, effort or fast mode.")
-            if thread and thread["state"] == "archived" and command not in {"new", "close"}:
-                raise ValueError("workspace archived; use [new]")
+            if thread and thread["state"] == "archived" and command != "close":
+                if self.code_channel_store.code_channel_root(self.team_id, channel):
+                    private_error = True
+                    raise ValueError("This code channel is closed. Start a new [code] handoff.")
+                if command != "new":
+                    raise ValueError("workspace archived; use [new]")
             if command and command not in {"new", "close"}:
                 private_error = True
                 if not thread:
@@ -345,7 +378,23 @@ class Bridge:
                     command_id=close["command_id"] if close else None,
                 )
                 self.store.thread_state(thread, "archived")
-                self.poller.finish(self.store.status(status_id), warning or "", "archived")
+                is_code_channel = self.code_channel_store.code_channel_root(self.team_id, channel)
+                closing_note = warning or ""
+                if is_code_channel:
+                    # Slack won't accept further deliveries after the channel is archived.
+                    self.store.execute(
+                        "UPDATE statuses SET state='superseded' WHERE channel=? "
+                        "AND state IN ('waiting','active','delivering')",
+                        (channel,),
+                    )
+                    closing_note = "\n\n".join(
+                        part for part in (text or "Coding session closed.", warning) if part
+                    )
+                self.poller.finish(self.store.status(status_id), closing_note, "archived")
+                if is_code_channel:
+                    status_id = None  # The closing message is already delivered.
+                    private_error = True
+                    archive_code_channel(self.slack, channel)
             else:
                 if not text:
                     raise ValueError("Include a prompt after the mention or bracket tokens")
@@ -353,7 +402,12 @@ class Bridge:
                     "chat_getPermalink", channel=channel, message_ts=event["ts"]
                 )["permalink"]
                 prompt = prompt_header(
-                    channel, thread_ts, event["ts"], permalink, text, sender=event.get("user")
+                    channel,
+                    thread_ts,
+                    event["ts"],
+                    permalink,
+                    text + event.get("flotilla_context", ""),
+                    sender=event.get("user"),
                 )
                 status_id = self.store.add_status(key, channel, thread_ts, prompt, options)
                 status_ts = self.store.status(status_id)["status_ts"] or self.slack.post(
