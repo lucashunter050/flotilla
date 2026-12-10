@@ -5,6 +5,8 @@ client_id = "daytona-worker"
 server_url = "wss://your-private-control-server/client"
 remote_token_file = "/data/config/client.token"
 repo = "/data/repos/project"
+# Fetch this remote branch before each new session checkout. Omit to use local HEAD.
+# worktree_base = "origin/main"
 workspace_root = "/data/workspaces"
 state_dir = "/data/state"
 headless_reserve_bytes = 1073741824

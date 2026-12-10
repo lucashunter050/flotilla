@@ -59,6 +59,14 @@ def test_headless_config_defaults_to_steering(tmp_path):
     assert Config.load(tmp_path).send_mode == "steer"
 
 
+def test_headless_worktree_base_is_loaded(tmp_path):
+    (tmp_path / "config.toml").write_text(
+        f'runtime_adapter = "headless"\nstate_dir = {json.dumps(str(tmp_path / "state"))}\n'
+        'worktree_base = "origin/main"\n'
+    )
+    assert Config.load(tmp_path).worktree_base == "origin/main"
+
+
 def test_workspace_pairing_requires_explicit_boolean_opt_in(tmp_path):
     path = tmp_path / "config.toml"
     state = f"state_dir = {json.dumps(str(tmp_path / 'state'))}\n"

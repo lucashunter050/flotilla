@@ -357,7 +357,16 @@ class HeadlessRuntime(Execution):
         path = Path(self.config.workspace_root) / "headless-sessions" / sid
         self.disk.require(git_common_dir(repo), path)
         value = {"session_id": sid, "workspace_id": workspace_id, "spec": effective}
-        with prepared_worktree(self.state_dir, repo, path, spec), self.store.connect() as db:
+        with (
+            prepared_worktree(
+                self.state_dir,
+                repo,
+                path,
+                spec,
+                worktree_base=getattr(self.config, "worktree_base", ""),
+            ),
+            self.store.connect() as db,
+        ):
             db.execute(
                 "INSERT INTO sessions(id,workspace_id,path,engine,native_id,spec) VALUES (?,?,?,?,?,?)",
                 (sid, workspace_id, str(path), engine, native_id, json.dumps(effective)),
