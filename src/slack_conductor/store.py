@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS slack_legacy_defaults (
 );
 CREATE TABLE IF NOT EXISTS slack_code_channels (
  team_id TEXT NOT NULL, channel TEXT NOT NULL, thread_ts TEXT NOT NULL,
+ event_key TEXT, source_notified INTEGER NOT NULL DEFAULT 0,
  PRIMARY KEY(team_id,channel)
 );
 """
@@ -50,6 +51,19 @@ class Store:
         self.event_ready = threading.Event()
         with self.connect() as conn:
             conn.executescript(SCHEMA)
+            handoff_columns = {
+                row[1] for row in conn.execute("PRAGMA table_info(slack_code_channels)")
+            }
+            if "event_key" not in handoff_columns:
+                conn.execute("ALTER TABLE slack_code_channels ADD COLUMN event_key TEXT")
+            if "source_notified" not in handoff_columns:
+                conn.execute(
+                    "ALTER TABLE slack_code_channels ADD COLUMN source_notified INTEGER NOT NULL DEFAULT 0"
+                )
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS slack_code_channels_event "
+                "ON slack_code_channels(event_key)"
+            )
             if "retry_at" not in {row[1] for row in conn.execute("PRAGMA table_info(events)")}:
                 conn.execute("ALTER TABLE events ADD COLUMN retry_at REAL NOT NULL DEFAULT 0")
             if "disk_retry_delay" not in {
@@ -223,11 +237,23 @@ class Store:
         )
         return rows[0]["thread_ts"] if rows else None
 
-    def reserve_code_channel(self, team_id, channel):
-        self.execute(
-            "INSERT OR IGNORE INTO slack_code_channels VALUES (?,?,'')", (team_id, channel)
+    def code_channel_handoff(self, event_key):
+        rows = self.rows(
+            "SELECT channel,thread_ts,source_notified FROM slack_code_channels WHERE event_key=?",
+            (event_key,),
         )
-        return self.code_channel_root(team_id, channel)
+        return rows[0] if rows else None
+
+    def reserve_code_channel(self, team_id, channel, event_key):
+        self.execute(
+            "INSERT INTO slack_code_channels(team_id,channel,thread_ts,event_key) VALUES (?,?,'',?)",
+            (team_id, channel, event_key),
+        )
+
+    def mark_code_channel_notified(self, event_key):
+        self.execute(
+            "UPDATE slack_code_channels SET source_notified=1 WHERE event_key=?", (event_key,)
+        )
 
     def accept_routed(self, team_id, event, route, destination, *, code_channel=False):
         """Atomically claim the thread and queue its first prompt in the winning client's store."""

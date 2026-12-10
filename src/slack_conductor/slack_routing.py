@@ -317,7 +317,7 @@ class Routing:
                 if source == "history":
                     return False
                 if code_root is not None:
-                    raise ValueError("This is already a Flotilla code channel.")
+                    raise ValueError("This is already a Flotilla work channel.")
                 client_id = self.resolve(user, name)
                 if not client_id:
                     raise ValueError(
@@ -329,7 +329,7 @@ class Routing:
                 audit(body, "accepted" if accepted else "duplicate", source)
                 return accepted
             if code_root == "":
-                raise ValueError("The code channel is still opening. Try again in a moment.")
+                raise ValueError("The work channel is still opening. Try again in a moment.")
             if code_root:
                 thread_ts = code_root
                 event = {**event, "thread_ts": code_root}

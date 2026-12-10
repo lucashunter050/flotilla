@@ -84,13 +84,15 @@ DM `profiles` to list your clients, `default <profile>` to choose the default fo
 
 Steering sends your correction to the running native turn. Queueing saves a separate turn to run afterward. Headless clients support both modes. Interactive session attachment and approval replies require Conductor.
 
-## Hand a discussion off to a code channel
+## Hand a discussion off to a work channel
 
 Reply in the original discussion with `@flotilla [code] implement the agreed retry behavior`. Put a profile selector before `[code]` to use a particular client, for example `@flotilla [profile:daytona][code] implement the agreed retry behavior`. Model and effort selectors go after `[code]`.
 
-Slack links the new code channel from the dispatch message, keeps the source channel's privacy, and invites the requester. Flotilla posts a brief and a link back to the discussion, then starts a fresh session on the requester's selected or default profile. When Slack makes the source replies available, Flotilla includes a short excerpt in the agent prompt. Mention Flotilla in the new channel to steer or queue follow-ups in its kickoff thread. The requester can send `@flotilla [close]` with an optional summary or PR link to close the workspace and archive the code channel. Slack keeps the archive searchable.
+Flotilla creates a regular `#flotilla-…` channel with the source channel's privacy, invites the requester, and posts one link in the original discussion. The kickoff includes the brief and a link back. Invite any teammates who need to join a private work channel. Start the handoff from a channel in your own workspace.
 
-For an existing Slack installation, the app operator applies the updated `slack-manifest.json` and reinstalls the same app to grant `code_channels:manage`. See [Slack's code channel setup](https://docs.slack.dev/ai/slack-code/#enabling-code-channels-for-your-app).
+Flotilla starts a fresh session on the requester's selected or default profile. When Slack makes the source replies available, Flotilla includes a short excerpt in the agent prompt. Mention Flotilla in the new channel to steer or queue follow-ups in its kickoff thread. The requester can send `@flotilla [close]` with an optional summary or PR link to close the workspace and archive the work channel. Slack keeps the archive searchable.
+
+For an existing Slack installation, the app operator applies the updated `slack-manifest.json` and reinstalls the same app to grant `channels:read`, `channels:manage`, `groups:read`, and `groups:write`.
 
 ## Mac desktop composer
 

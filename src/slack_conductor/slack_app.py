@@ -253,7 +253,7 @@ class Bridge:
             self.slack.post(
                 event["user"],
                 None,
-                "The code channel is still opening. Try again in a moment.",
+                "The work channel is still opening. Try again in a moment.",
                 f"code-opening:{self.team_id}:{channel}:{ts}",
                 status_header=False,
             )
@@ -343,7 +343,7 @@ class Bridge:
             if thread and thread["state"] == "archived" and command != "close":
                 if self.code_channel_store.code_channel_root(self.team_id, channel):
                     private_error = True
-                    raise ValueError("This code channel is closed. Start a new [code] handoff.")
+                    raise ValueError("This work channel is closed. Start a new [code] handoff.")
                 if command != "new":
                     raise ValueError("workspace archived; use [new]")
             if command and command not in {"new", "close"}:
