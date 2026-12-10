@@ -1164,7 +1164,10 @@ AGY_SCRIPT = """#!/usr/bin/env python3
 import json, os, sys, time
 from pathlib import Path
 args = sys.argv[1:]
-assert args == ['acp', '--process-per-session', '--dangerously-skip-permissions'], args
+sandboxed = os.environ.get('HEADLESS_AGY_SANDBOX') == '1'
+expected = (['acp', '--sandbox', '--process-per-session'] if sandboxed else
+            ['acp', '--process-per-session', '--dangerously-skip-permissions'])
+assert args == expected, args
 calls = Path(os.environ['HEADLESS_CALLS'])
 
 def emit(**fields):
@@ -1190,11 +1193,12 @@ assert prior['method'] == 'initialize'
 reply(prior, protocolVersion=1, agentCapabilities={'loadSession': True})
 start = receive()
 assert start['method'] in {'session/new', 'session/load', 'session/resume'}
+modes = {'currentModeId': 'auto', 'availableModes': [{'id': 'auto'}, {'id': 'accept-edits'}]}
 if start['method'] == 'session/new':
-    reply(start, sessionId='agy-id', configOptions=[])
+    reply(start, sessionId='agy-id', modes=modes, configOptions=[])
 else:
     assert start['params']['sessionId'] == 'agy-id'
-    reply(start, configOptions=[])
+    reply(start, modes=modes, configOptions=[])
 request = receive()
 while request['method'] == 'session/set_config_option':
     assert request['params']['sessionId'] == 'agy-id'
@@ -1203,9 +1207,24 @@ while request['method'] == 'session/set_config_option':
         {'id':'thought_level','type':'select','currentValue':'medium','options':[]},
     ])
     request = receive()
+if sandboxed:
+    assert request['method'] == 'session/set_mode'
+    assert request['params'] == {'sessionId': 'agy-id', 'modeId': 'accept-edits'}
+    reply(request)
+    update(sessionUpdate='current_mode_update', currentModeId='accept-edits')
+    request = receive()
 assert request['method'] == 'session/prompt'
 prompt = request['params']['prompt'][0]['text']
 update(sessionUpdate='agent_message_chunk', content={'type':'text','text':'provisional '})
+if prompt == 'needs permission':
+    emit(id='permission-1', method='session/request_permission',
+         params={'sessionId': 'agy-id', 'options': [
+             {'optionId': 'allow', 'kind': 'allow_once'},
+             {'optionId': 'deny', 'kind': 'reject_once'},
+         ]})
+    decision = receive()
+    assert decision['id'] == 'permission-1'
+    assert decision['result'] == {'outcome': {'outcome': 'selected', 'optionId': 'deny'}}
 if prompt == 'hold':
     update(sessionUpdate='tool_call', toolCallId='bash', title='Run command', kind='execute',
            status='in_progress', content=[])
@@ -1246,13 +1265,22 @@ def _allow_agy(config, monkeypatch):
     config.engine_model = "gemini-4-neon-medium"
 
 
-def test_agy_streams_and_resumes_after_worker_restart(tmp_path, monkeypatch):
+@pytest.mark.parametrize("sandboxed", [False, True])
+def test_agy_streams_and_resumes_after_worker_restart(tmp_path, monkeypatch, sandboxed):
     config, calls = _agy_fixture(tmp_path, monkeypatch)
+    config.engine_permission_policy = "read-only"
     runtime = HeadlessRuntime(config)
     assert "agy" not in runtime.probe()["configuration"]["engines"]
     with pytest.raises(Unsupported, match="external-sandbox"):
         runtime.create("unsupported", {})
-    _allow_agy(config, monkeypatch)
+    if sandboxed:
+        monkeypatch.setattr(
+            "slack_conductor.headless.agy_stream.sys", SimpleNamespace(platform="darwin")
+        )
+        monkeypatch.setenv("HEADLESS_AGY_SANDBOX", "1")
+        config.engine_permission_policy = "workspace-write"
+    else:
+        _allow_agy(config, monkeypatch)
 
     assert runtime.probe()["configuration"]["engine_capabilities"]["agy"] == {
         "queue": True,
@@ -1291,7 +1319,39 @@ def test_agy_streams_and_resumes_after_worker_restart(tmp_path, monkeypatch):
     ]
     methods = [json.loads(line)["method"] for line in calls.read_text().splitlines()]
     assert methods.count("session/new") == 1
-    assert methods.count("session/load") + methods.count("session/resume") == 1
+    assert methods.count("session/resume") == 1
+    assert methods.count("session/set_mode") == (2 if sandboxed else 0)
+
+
+def test_agy_workspace_write_surfaces_declined_approval(tmp_path, monkeypatch):
+    config, _ = _agy_fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        "slack_conductor.headless.agy_stream.sys", SimpleNamespace(platform="darwin")
+    )
+    monkeypatch.setenv("HEADLESS_AGY_SANDBOX", "1")
+    config.engine_permission_policy = "workspace-write"
+    runtime = HeadlessRuntime(config)
+    sid = runtime.create("agy-create", {})["session_id"]
+
+    def results():
+        return [
+            row["event"]
+            for row in runtime.observe(sid)["events"]
+            if row["event"]["kind"] == "result"
+        ]
+
+    runtime.submit("denied", sid, "message", "run", "needs permission", {})
+    runtime.start({sid: sid})
+    try:
+        _wait(results)
+    finally:
+        runtime.shutdown()
+    results = results()
+    assert len(results) == 1
+    assert results[0]["error"]
+    assert results[0]["text"] == (
+        "Antigravity requested tool approval that the headless worker cannot grant."
+    )
 
 
 @pytest.mark.parametrize("interrupt", [False, True])

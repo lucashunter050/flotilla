@@ -1,15 +1,24 @@
 """Antigravity worker policy and normalized event decoding."""
 
+import sys
+
 from ..runtime import Unsupported
 from .permissions import validate
 
 AGY_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+AGY_PERMISSION_DENIED = "Antigravity requested tool approval that the headless worker cannot grant."
 
 
 def require_policy(policy, configured):
-    if policy != "external-sandbox" or configured != "external-sandbox":
-        raise Unsupported("Antigravity requires an isolated worker with external-sandbox policy")
-    validate(policy)
+    if policy == configured and (
+        policy == "external-sandbox" or (sys.platform == "darwin" and policy == "workspace-write")
+    ):
+        validate(policy)
+        return
+    raise Unsupported(
+        "Antigravity requires macOS with workspace-write policy or an isolated Linux worker "
+        "with external-sandbox policy"
+    )
 
 
 def decode(source):
@@ -47,6 +56,8 @@ def decode(source):
                 "antigravity model is unavailable."
             ):
                 detail = "Antigravity model is unavailable. Choose a model from agy models."
+            elif error == AGY_PERMISSION_DENIED:
+                detail = AGY_PERMISSION_DENIED
             elif message in {
                 "authentication required",
                 "authentication failed or timed out",

@@ -111,3 +111,8 @@ def test_agy_acp_never_reports_cancelled_partial_output_as_success(channel, tmp_
         events = reader.submit(list, map(json.loads, channel.lines("waiting"))).result(timeout=5)
     assert events[-1]["result"]["conversation_id"] == sid
     assert events[-1]["result"]["status"] == "ERROR"
+
+
+def test_agy_workspace_write_requires_advertised_accept_edits(channel, tmp_path):
+    with pytest.raises(RuntimeError, match="does not advertise accept-edits"):
+        channel.start(tmp_path, {"permission_policy": "workspace-write"}, "existing-native-id")

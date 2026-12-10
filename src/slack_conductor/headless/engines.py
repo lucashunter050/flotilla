@@ -19,6 +19,8 @@ def command(config, engine, native_id, *, first=False, spec=None):
     effort = spec.get("effort", getattr(config, "engine_effort", None))
     if engine == "agy":
         agy_stream.require_policy(policy, config.engine_permission_policy)
+        if policy == "workspace-write":
+            return [str(config.agy_binary), "acp", "--sandbox", "--process-per-session"]
         return [
             str(config.agy_binary),
             "acp",

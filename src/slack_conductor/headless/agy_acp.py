@@ -7,12 +7,14 @@ import threading
 import time
 from concurrent.futures import Future
 
+from .agy_stream import AGY_PERMISSION_DENIED
 from .agy_transcript import AgyTranscript
 from .process_host import Rejected, write_json_line
 
 MAX_EVENT = 2_000_000
 STEER_POLL = 0.1
 _POLL_STEERS = object()
+_ACCEPT_EDITS = "accept-edits"
 
 
 def _rpc_error(source):
@@ -43,6 +45,9 @@ class AgyACP:
         self._latest = None
         self._session_id = None
         self._settings = {}
+        self._workspace_write = False
+        self._mode_confirmed = Future()
+        self._permission_denied = False
         self._closed = False
         self._write_failed = False
         self._picked_up = False
@@ -78,6 +83,7 @@ class AgyACP:
                 self._calls.pop(request_id, None)
 
     def start(self, cwd, spec, native_id=None):
+        self._workspace_write = spec.get("permission_policy") == "workspace-write"
         initialized = self._call(
             "initialize",
             protocolVersion=1,
@@ -96,6 +102,7 @@ class AgyACP:
             raise RuntimeError("Antigravity did not return the expected conversation identity")
         self._session_id = sid
         self._transcript = AgyTranscript(sid)
+        modes = reply.get("modes")
         for key, name in (("model", "model"), ("effort", "thought_level")):
             if value := spec.get(key):
                 reply = self._call(
@@ -107,7 +114,23 @@ class AgyACP:
             if isinstance(option, dict)
         }
         self._settings = {"model": current.get("model"), "effort": current.get("thought_level")}
+        if self._workspace_write:
+            self._require_accept_edits(sid, modes)
         return sid
+
+    def _require_accept_edits(self, sid, modes):
+        if not isinstance(modes, dict) or not any(
+            isinstance(mode, dict) and mode.get("id") == _ACCEPT_EDITS
+            for mode in modes.get("availableModes") or []
+        ):
+            raise RuntimeError("Antigravity does not advertise accept-edits mode.")
+        if modes.get("currentModeId") == _ACCEPT_EDITS:
+            return
+        self._call("session/set_mode", sessionId=sid, modeId=_ACCEPT_EDITS)
+        try:
+            self._mode_confirmed.result(timeout=20)
+        except TimeoutError:
+            raise RuntimeError("Antigravity did not confirm accept-edits mode.") from None
 
     def _emit(self, event, **fields):
         self._events.put(
@@ -185,10 +208,19 @@ class AgyACP:
             self._emit("step_update", step_type="user_input")
 
     def _update(self, params):
-        if self._latest is None or params.get("sessionId") != self._session_id:
+        if params.get("sessionId") != self._session_id:
             return
         update = params.get("update", {})
         kind = update.get("sessionUpdate")
+        if (
+            self._workspace_write
+            and kind == "current_mode_update"
+            and update.get("currentModeId") == _ACCEPT_EDITS
+            and not self._mode_confirmed.done()
+        ):
+            self._mode_confirmed.set_result(None)
+        if self._latest is None:
+            return
         if kind == "agent_message_chunk":
             content = update.get("content", {})
             text = content.get("text")
@@ -221,6 +253,8 @@ class AgyACP:
         if response is None:
             return
         stop = result.get("stopReason") if isinstance(result, dict) else None
+        if self._permission_denied:
+            error = AGY_PERMISSION_DENIED
         if error or stop != "end_turn":
             response.set_exception(RuntimeError(error or "Antigravity did not complete the turn."))
         else:
@@ -250,6 +284,22 @@ class AgyACP:
         )
         self._events.put(None)
 
+    def _deny_permission(self, request_id, params):
+        outcome = {"outcome": "cancelled"}
+        if (
+            self._workspace_write
+            and self._latest is not None
+            and params.get("sessionId") == self._session_id
+        ):
+            self._permission_denied = True
+            for option in params.get("options") or []:
+                if isinstance(option, dict) and option.get("kind") == "reject_once":
+                    option_id = option.get("optionId")
+                    if isinstance(option_id, str) and option_id:
+                        outcome = {"outcome": "selected", "optionId": option_id}
+                        break
+        self._send(id=request_id, result={"outcome": outcome})
+
     def _read(self):
         failure = RuntimeError("Antigravity ACP disconnected")
         try:
@@ -264,7 +314,7 @@ class AgyACP:
                         self._update(source.get("params", {}))
                     elif method and request_id is not None:
                         if method == "session/request_permission":
-                            self._send(id=request_id, result={"outcome": {"outcome": "cancelled"}})
+                            self._deny_permission(request_id, source.get("params") or {})
                         else:
                             self._send(
                                 id=request_id, error={"code": -32601, "message": "Unsupported"}
@@ -280,6 +330,8 @@ class AgyACP:
         finally:
             with self._lock:
                 self._closed = True
+                if not self._mode_confirmed.done():
+                    self._mode_confirmed.set_exception(failure)
                 self._observe_steers()
                 if self._transcript is not None:
                     self._transcript.close()
