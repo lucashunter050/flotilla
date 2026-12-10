@@ -84,6 +84,16 @@ DM `profiles` to list your clients, `default <profile>` to choose the default fo
 
 Steering sends your correction to the running native turn. Queueing saves a separate turn to run afterward. Headless clients support both modes. Interactive session attachment and approval replies require Conductor.
 
+## Hand a discussion off to a work channel
+
+Reply in the original discussion with `@flotilla [code] implement the agreed retry behavior`. Put a profile selector before `[code]` to use a particular client, for example `@flotilla [profile:daytona][code] implement the agreed retry behavior`. Model and effort selectors go after `[code]`.
+
+Flotilla creates a regular `#flotilla-…` channel with the source channel's privacy, invites the requester, and posts one link in the original discussion. The kickoff includes the brief and a link back. Invite any teammates who need to join a private work channel. Start the handoff from a channel in your own workspace.
+
+Flotilla starts a fresh session on the requester's selected or default profile. When Slack makes the source replies available, Flotilla includes a short excerpt in the agent prompt. Mention Flotilla in the new channel to steer or queue follow-ups in its kickoff thread. The requester can send `@flotilla [close]` with an optional summary or PR link to close the workspace and archive the work channel. Slack keeps the archive searchable.
+
+For an existing Slack installation, the app operator applies the updated `slack-manifest.json` and reinstalls the same app to grant `channels:read`, `channels:manage`, `groups:read`, and `groups:write`.
+
 ## Mac desktop composer
 
 On Conductor 0.100, set `conductor_control = "accessibility"` in the Mac client's `config.toml` and restart the Flotilla client. Grant Accessibility access to the interpreter running the Flotilla service. Keep the Mac unlocked with Conductor open. Use your existing Slack profile and thread links.

@@ -84,6 +84,228 @@ def event(user, ts, text, *, thread=None, direct=False):
     return {"team_id": "T1", "event": message}
 
 
+@pytest.mark.parametrize("private", [False, True])
+def test_code_handoff_keeps_work_in_one_regular_channel_across_replay(tmp_path, private):
+    bridge, endpoints = setup(tmp_path)
+    client_id = register(bridge, endpoints, "U2", "2" * 32, backend="headless")
+    requests = []
+
+    def call(method, **params):
+        if method == "conversations_info":
+            assert params == {"channel": "C1"}
+            return {"channel": {"is_private": private}}
+        if method == "chat_getPermalink":
+            return {"permalink": f"https://slack.test/{params['channel']}/{params['message_ts']}"}
+        if method == "conversations_replies":
+            assert params["channel"] == "C1" and params["ts"] == "1"
+            return {
+                "messages": [
+                    {"user": "U1", "text": "Keep the retry optional.", "ts": "1"},
+                    {"user": "B", "bot_id": "B1", "text": "Skip bot output.", "ts": "1.1"},
+                ],
+            }
+        requests.append((method, params))
+        if method == "conversations_create":
+            return {"channel": {"id": "CODE", "is_private": private}}
+        if method == "conversations_archive" and requests.count(requests[-1]) == 1:
+            raise OSError("Slack connection lost")
+        return {"ok": True}
+
+    bridge.slack.call = call
+    router = Routing(bridge)
+    assert router.receive(event("U1", "1", "<@B> discuss the retry"))
+    bridge.process(bridge.store.next_event())
+    old_route = bridge.store.route("T1", "C1", "1")
+    body = event("U2", "2", "<@B> [profile:daytona][code] implement this", thread="1")
+    assert router.receive(body)
+    assert not router.receive(body)
+    request = bridge.store.next_event()
+    bridge.process(request)
+
+    assert bridge.store.route("T1", "C1", "1") == old_route
+    kickoff = bridge.store.code_channel_root("T1", "CODE")
+    assert bridge.store.route("T1", "CODE", kickoff) == {
+        "owner_id": "U2",
+        "client_id": client_id,
+    }
+    assert [post[0] for post in bridge.slack.posts] == ["C1", "CODE", "C1"]
+    assert "https://slack.test/C1/1" in bridge.slack.posts[1][2]
+    assert bridge.slack.posts[2][1] == "1"
+    assert f"https://slack.test/CODE/{kickoff}" in bridge.slack.posts[2][2]
+    method, params = requests[0]
+    assert method == "conversations_create"
+    assert params["name"].startswith("flotilla-implement-this-")
+    assert params["is_private"] is private and params["team_id"] == "T1"
+    invited = ("conversations_invite", {"channel": "CODE", "users": "U2"})
+    assert requests[1] == invited
+    reboot = Routing(bridge)
+    bridge.process(request)
+    assert requests == [(method, params), invited]
+    assert len(bridge.slack.posts) == 3
+
+    client = reboot.to_bridge(client_id)
+    client.process(client.store.next_event())
+    prompt = endpoints[client_id].sent[0][2]
+    assert "implement this" in prompt and "U1: Keep the retry optional." in prompt
+    assert "Skip bot output" not in prompt
+    assert "sender=<@U2>" in prompt
+    assert len(bridge.conductor.sent) == 1
+
+    followup = event("U1", "3", "<@B> [steer] keep the timeout")
+    followup["event"]["channel"] = "CODE"
+    assert reboot.receive(followup)
+    client.process(client.store.next_event())
+    assert endpoints[client_id].sent[-1][3]["send_mode"] == "steer"
+    assert bridge.slack.posts[-1][:2] == ("CODE", kickoff)
+
+    close = event("U2", "4", "<@B> [close] Shipped the retry.")
+    close["event"]["channel"] = "CODE"
+    assert reboot.receive(close)
+    closing_event = client.store.next_event()
+    client.process(closing_event)
+    client.store.execute("UPDATE events SET retry_at=0 WHERE key=?", (closing_event["key"],))
+    client.process(client.store.next_event())
+    assert requests[-1] == ("conversations_archive", {"channel": "CODE"})
+    assert requests[-2] == requests[-1]
+    assert [mutation[0] for mutation in endpoints[client_id].mutations].count("archive") == 1
+    assert "Shipped the retry." in bridge.slack.edits[-1][1]
+    assert client.store.active() == []
+
+
+def test_code_handoff_missing_scope_does_not_start_work_in_origin(tmp_path):
+    bridge, _ = setup(tmp_path)
+
+    def call(method, **params):
+        if method == "conversations_info":
+            return {"channel": {"is_private": False}}
+        assert method == "conversations_create"
+        raise SlackApiError("Slack API failed", {"error": "missing_scope"})
+
+    bridge.slack.call = call
+    router = Routing(bridge)
+    assert router.receive(event("U1", "2", "<@B> [code] fix the retry", thread="1"))
+    bridge.process(bridge.store.next_event())
+    assert bridge.store.route("T1", "C1", "1") is None
+    assert bridge.store.next_event() is None
+    assert bridge.conductor.sent == []
+    assert len(bridge.slack.posts) == 1
+    assert bridge.slack.posts[0][:2] == ("U1", None)
+    assert "channels:manage" in bridge.slack.posts[0][2]
+
+
+def test_code_channel_reserves_ownership_before_retrying_kickoff(tmp_path):
+    bridge, endpoints = setup(tmp_path)
+    register(bridge, endpoints, "U2", "2" * 32)
+    router = Routing(bridge)
+    post = bridge.slack.post
+    mutations = []
+
+    def call(method, **params):
+        if method == "conversations_info":
+            return {"channel": {"is_private": False}}
+        if method == "chat_getPermalink":
+            return {"permalink": "https://slack.test/thread"}
+        mutations.append(method)
+        if method == "conversations_create":
+            return {"channel": {"id": "CODE", "is_private": False}}
+        if mutations.count("conversations_invite") == 2:
+            raise SlackApiError("Slack API failed", {"error": "already_in_channel"})
+        return {"ok": True}
+
+    def interrupted(*args, **kwargs):
+        assert bridge.store.code_channel_root("T1", "CODE") == ""
+        raise OSError("Slack connection lost")
+
+    def interrupted_source_link(*args, **kwargs):
+        if args[:2] == ("C1", "2"):
+            raise OSError("Slack connection lost")
+        return post(*args, **kwargs)
+
+    bridge.slack.call = call
+    bridge.slack.post = interrupted
+    assert router.receive(event("U1", "2", "<@B> [code] fix it"))
+    source = bridge.store.next_event()
+    bridge.process(source)
+    bridge.slack.post = post
+    other = event("U2", "3", "<@B> I have a suggestion")
+    other["event"]["channel"] = "CODE"
+    assert not router.receive(other)
+    assert bridge.slack.posts[-1][:2] == ("U2", None)
+    assert bridge.store.route("T1", "CODE", "3") is None
+
+    bridge.slack.post = interrupted_source_link
+    bridge.store.execute("UPDATE events SET retry_at=0 WHERE key=?", (source["key"],))
+    bridge.process(bridge.store.next_event())
+    kickoff = bridge.store.code_channel_root("T1", "CODE")
+    assert kickoff
+    assert bridge.store.route("T1", "CODE", kickoff)["owner_id"] == "U1"
+
+    bridge.slack.post = post
+    bridge.store.execute("UPDATE events SET retry_at=0 WHERE key=?", (source["key"],))
+    bridge.process(bridge.store.next_event())
+    assert mutations == ["conversations_create", "conversations_invite", "conversations_invite"]
+    assert [post[:2] for post in bridge.slack.posts] == [("U2", None), ("CODE", None), ("C1", "2")]
+
+
+@pytest.mark.parametrize("creator", ["B", "U2"])
+def test_code_handoff_recovers_ambiguous_create_only_for_its_own_channel(tmp_path, creator):
+    bridge, _ = setup(tmp_path)
+    router = Routing(bridge)
+    names = []
+
+    def call(method, **params):
+        if method == "conversations_info":
+            return {"channel": {"is_private": True}}
+        if method == "conversations_create":
+            names.append(params["name"])
+            if len(names) == 1:
+                raise OSError("Slack connection lost after sending create")
+            raise SlackApiError("Slack API failed", {"error": "name_taken"})
+        if method == "conversations_list":
+            assert params["types"] == "private_channel"
+            if params["cursor"] is None:
+                return {"channels": [], "response_metadata": {"next_cursor": "more"}}
+            assert params["cursor"] == "more"
+            return {
+                "channels": [
+                    {"id": "CODE", "name": names[0], "creator": creator, "is_private": True},
+                ]
+            }
+        if method == "conversations_invite":
+            return {"ok": True}
+        assert method == "chat_getPermalink"
+        return {"permalink": "https://slack.test/thread"}
+
+    bridge.slack.call = call
+    assert router.receive(event("U1", "2", "<@B> [code] fix it"))
+    source = bridge.store.next_event()
+    bridge.process(source)
+    bridge.store.execute("UPDATE events SET retry_at=0 WHERE key=?", (source["key"],))
+    bridge.process(bridge.store.next_event())
+    assert names == [names[0], names[0]]
+    if creator == "B":
+        assert bridge.store.code_channel_root("T1", "CODE")
+        assert [post[:2] for post in bridge.slack.posts] == [("CODE", None), ("C1", "2")]
+    else:
+        assert bridge.store.code_channel_root("T1", "CODE") is None
+        assert [post[:2] for post in bridge.slack.posts] == [("U1", None)]
+
+
+def test_code_handoff_does_not_copy_an_external_discussion(tmp_path):
+    bridge, _ = setup(tmp_path)
+
+    def call(method, **params):
+        assert method == "conversations_info"
+        return {"channel": {"is_private": True, "is_ext_shared": True}}
+
+    bridge.slack.call = call
+    assert Routing(bridge).receive(event("U1", "2", "<@B> [code] fix it"))
+    bridge.process(bridge.store.next_event())
+    assert [post[:2] for post in bridge.slack.posts] == [("U1", None)]
+    assert "your own Slack workspace" in bridge.slack.posts[0][2]
+    assert bridge.store.next_event() is None
+
+
 def connector_dm(ts, text, *, formatted=False):
     attribution = "*Sent using* <@UAPP>"
     visible = f"`{text}`" if formatted else text
