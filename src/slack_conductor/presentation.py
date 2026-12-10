@@ -3,7 +3,7 @@
 import html
 
 from .file_links import image_blocks
-from .markdown import markdown_chunks
+from .markdown import BLOCK_BUDGET, markdown_chunks
 
 STATES = {
     "creating": ("🏗️", "Creating workspace"),
@@ -24,10 +24,14 @@ STATES = {
 }
 
 
-def pages(phase, content="", detail="", note=""):
+def _header(phase, detail):
     emoji, label = STATES[phase]
     detail = html.escape(" ".join(str(detail).split())[:120])
-    header = f"{emoji} *{label}*" + (f" · {detail}" if detail else "")
+    return f"{emoji} *{label}*" + (f" · {detail}" if detail else "")
+
+
+def pages(phase, content="", detail="", note=""):
+    header = _header(phase, detail)
     body = content + (f"\n\nNote: {note}" if note else "")
     # Reserve room for the first page's header, including escaped characters.
     parts = markdown_chunks(body.strip(), limit=3900 - len(header) - 20) if body.strip() else [""]
@@ -65,4 +69,25 @@ def live(turn, note=""):
             ) + count
         else:
             detail = (detail + " · " if detail else "") + count
-    return render(phase, turn.content, detail, note)
+    header = _header(phase, detail)
+    limit = 3900 - len(header) - 20
+    note_body = f"Note: {note}" if note else ""
+    body = (turn.content + "\n\n" + note_body).strip()
+    parts = markdown_chunks(body, limit)
+    first = next(parts, "")
+    if next(parts, None) is None or not turn.content.strip():
+        return header + (f"\n\n{first}" if first else "")
+
+    omitted = "_Earlier output omitted from this preview._"
+    # Keep room for both the output and the note, even when the note itself is long.
+    note_budget = 4 if note_body else 0
+    if note_body:
+        note_body = next(markdown_chunks(note_body, 800, note_budget), "")
+    preview_limit = limit - len(omitted) - len(note_body) - 4
+    preview = next(
+        markdown_chunks(
+            turn.content.strip(), preview_limit, BLOCK_BUDGET - note_budget - 1, from_end=True
+        ),
+        "",
+    )
+    return "\n\n".join(part for part in (header, note_body, omitted, preview) if part)

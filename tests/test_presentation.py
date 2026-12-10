@@ -29,6 +29,22 @@ def test_headers_and_background_content_survive_state_changes():
     assert live(turn).endswith("I'll verify after deployment.")
 
 
+@pytest.mark.parametrize(
+    "earlier", ["previous interim output " * 300, "\n\n".join("# Earlier" for _ in range(60))]
+)
+def test_live_preview_keeps_latest_markdown_and_note(earlier):
+    fresh = '~~~python\nprint("fresh update")\n~~~'
+    turn = Turn(phase="working", detail="running checks", content=f"{earlier}\n\n{fresh}")
+
+    preview = live(turn, "follow-up requested")
+
+    assert preview.startswith("⚙️ *Working* · running checks\n\n")
+    assert "Note: follow-up requested" in preview
+    assert "_Earlier output omitted from this preview._" in preview
+    assert preview.endswith(fresh)
+    assert len(preview) <= 3900
+
+
 def test_long_final_has_one_status_header_and_closed_code_fences():
     output = pages("done", "```python\n" + "print('hello')\n" * 1000 + "```", "<&>" * 100)
     assert len(output) > 1
@@ -162,8 +178,10 @@ def test_repeated_steers_retry_cleanup_and_deliver_long_answer_at_latest_message
     first = status(store, "e1", "first")
     message(conn, "user", "first", "turn")
     event(conn, "task_started", task_id="job", description="preview")
-    result(conn, "Waiting for preview.", "turn")
-    poller = Poller(store, db, slack, settle_seconds=0)
+    earlier = "Early output from the original turn.\n" * 250
+    result(conn, earlier + "\nWaiting for preview.", "turn")
+    now = 10
+    poller = Poller(store, db, slack, clock=lambda: now, settle_seconds=0)
     poller.tick()
     for key in ("second", "third"):
         new = status(store, key, key, cursor=db.cursor("s"))
@@ -186,10 +204,16 @@ def test_repeated_steers_retry_cleanup_and_deliver_long_answer_at_latest_message
     poller.tick()
     assert store.status(new)["discard_ts"] != "[]"
     slack.delete = original_delete
-    poller = Poller(store, db, slack, settle_seconds=0)
+    poller = Poller(store, db, slack, clock=lambda: now, settle_seconds=0)
     poller.reconcile()
     assert store.status(new)["discard_ts"] == "[]"
     assert "status-3" not in slack.deletes
+    now += 2
+    result(conn, earlier + "\nA new response to the steer.", "turn")
+    poller.tick()
+    assert slack.edits[-1][0] == "status-3"
+    assert slack.edits[-1][1].endswith("A new response to the steer.")
+    assert not slack.posts
     event(conn, "task_notification", task_id="job", status="completed")
     answer = "Verified the preview.\n" * 250
     result(conn, answer, "turn")

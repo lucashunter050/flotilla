@@ -169,10 +169,15 @@ def _units(text, limit, budget):
         yield from _slices(text, limit)
 
 
-def markdown_chunks(text, limit=3900, budget=BLOCK_BUDGET):
+def markdown_chunks(text, limit=3900, budget=BLOCK_BUDGET, *, from_end=False):
+    """Yield standalone Markdown pages, starting at either end of the source."""
+    blocks = _units(text, limit, budget)
+    if from_end:
+        blocks = reversed(list(blocks))
     page = ""
-    for block in _units(text, limit, budget):
-        combined = page + "\n\n" + block if page else block
+    for block in blocks:
+        ordered = (block, page) if from_end else (page, block)
+        combined = "\n\n".join(filter(None, ordered))
         if page and (len(combined) > limit or _cost(MD.parse(combined)) > budget):
             yield page
             page = block
