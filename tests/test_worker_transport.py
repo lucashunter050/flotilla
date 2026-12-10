@@ -1,6 +1,7 @@
 """Headless worker over the real loopback transport and server poller."""
 
 import base64
+import socket
 import sqlite3
 import subprocess
 import threading
@@ -61,7 +62,7 @@ def _fake_engine(tmp_path):
     binary = tmp_path / "claude"
     binary.write_text(
         "#!/usr/bin/env python3\n"
-        "import json,os,sys\n"
+        "import json,os,sys,time\n"
         "from pathlib import Path\n"
         "args=sys.argv[1:]\n"
         "sid=args[args.index('--session-id')+1] if '--session-id' in args else args[args.index('--resume')+1]\n"
@@ -73,6 +74,8 @@ def _fake_engine(tmp_path):
         "Path('artifact.txt').write_text('headless file bytes')\n"
         "print(json.dumps({'type':'system','subtype':'init','session_id':sid}),flush=True)\n"
         "print(json.dumps({**user,'session_id':sid,'isReplay':True}),flush=True)\n"
+        "if '--resume' in args:\n"
+        "    while not Path(os.environ['WORKER_ENGINE_RELEASE']).exists(): time.sleep(0.02)\n"
         "print(json.dumps({'type':'assistant','session_id':sid,'message':{'content':[{'type':'text','text':'headless answer'}]}}),flush=True)\n"
         "print(json.dumps({'type':'result','session_id':sid,'result':'headless answer'}),flush=True)\n"
     )
@@ -113,6 +116,8 @@ def test_headless_worker_transports_queue_receipts_poller_files_and_reconnect(
     monkeypatch.setattr("slack_conductor.headless.execution.disk_retry_delay", lambda _: 1)
     monkeypatch.setattr("slack_conductor.slack_app.disk_retry_delay", lambda _: 1)
     monkeypatch.setenv("WORKER_ENGINE_CALLS", str(calls))
+    release_engine = tmp_path / "release-engine"
+    monkeypatch.setenv("WORKER_ENGINE_RELEASE", str(release_engine))
     server_state, client_state = tmp_path / "server", tmp_path / "client"
     server_state.mkdir()
     client_state.mkdir()
@@ -218,18 +223,24 @@ def test_headless_worker_transports_queue_receipts_poller_files_and_reconnect(
         )
         assert len(calls.read_text().splitlines()) == 1
         pressure["launch"] = False
-        eventually(lambda: len(calls.read_text().splitlines()) == 2)
+        eventually(lambda: server.db.pickup(sid, "follow-up"))
+        assert len(calls.read_text().splitlines()) == 2
+
+        # Drop the relay TCP connection while the native turn is still running.
+        peer = server.peer
+        peer.socket.shutdown(socket.SHUT_RDWR)
+        eventually(lambda: server.ready() and server.peer is not peer)
+        assert server.db.session(sid)["status"] == "working"
+        assert server.db.pickup(sid, "follow-up")
+        release_engine.touch()
+
         eventually(lambda: proxy.observe(sid, view="snapshot")["rest"]["confirmed"])
-        assert (
-            len(
-                [
-                    e
-                    for e in proxy.observe(sid, view="events")["events"]
-                    if e["event"]["kind"] == "input"
-                ]
-            )
-            == 2
-        )
+        events = [row["event"] for row in proxy.observe(sid, view="events")["events"]]
+        assert sum(event["kind"] == "input" for event in events) == 2
+        results = [event for event in events if event["kind"] == "result"]
+        assert len(results) == 2
+        assert results[-1]["text"] == "headless answer"
+        assert not results[-1].get("error")
 
         workspace = Path(proxy.describe(sid)["path"])
         assert (workspace / "artifact.txt").read_bytes() == b"headless file bytes"
